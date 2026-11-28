@@ -11,6 +11,7 @@ import { NavLink } from "@/components/NavLink";
 import { useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { cn } from "@/lib/utils";
+import { isPracticeAdministrator } from "@/lib/tenantAdminSummary";
 import { usePermissions } from "@/hooks/usePermissions";
 import { TAXLOUNGE } from "@/lib/productIdentity";
 import { useAuth } from "@/contexts/AuthContext";
@@ -129,7 +130,7 @@ export function AppSidebar({ onNavigate }: AppSidebarProps) {
   const [collapsed, setCollapsed] = useState(false);
   const [navSearch, setNavSearch] = useState("");
   const { pathname } = useLocation();
-  const { can, loading, role } = usePermissions();
+  const { can, loading, role, tenantId, userKind } = usePermissions();
   const { user } = useAuth();
   const branding = usePracticeBranding();
   const features = usePracticeFeatures();
@@ -150,6 +151,7 @@ export function AppSidebar({ onNavigate }: AppSidebarProps) {
   };
 
   const isVisible = (item: NavItem) => {
+    if (item.url === "/admin" && !isPracticeAdministrator({ userId: user?.id, tenantId, role, userKind, loading, canViewSettings: can("settings", "view") })) return false;
     if (item.permission && !can(item.permission[0], item.permission[1])) return false;
     if (item.featureKey && features[item.featureKey] !== true) return false;
     if (item.moduleKey && !canUseModule(session.role, item.moduleKey)) return false;
