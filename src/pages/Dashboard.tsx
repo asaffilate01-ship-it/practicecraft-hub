@@ -14,6 +14,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { supabase } from "@/integrations/supabase/client";
 import { useBillingKPIs, useDashboardKPIs, useOverdueTasks, useUpcomingTasks } from "@/hooks/useDashboardData";
+import { usePermissions } from "@/hooks/usePermissions";
 import { cn } from "@/lib/utils";
 
 const entityColors: Record<string, string> = {
@@ -67,13 +68,19 @@ function MetricCard({ label, value, helper, icon: Icon, tone = "plain", onClick 
 
 export default function Dashboard() {
   const navigate = useNavigate();
-  const { data: kpis, isLoading: kpisLoading } = useDashboardKPIs();
-  const { data: overdueTasks } = useOverdueTasks();
-  const { data: upcomingTasks } = useUpcomingTasks();
-  const { data: billingKPIs } = useBillingKPIs();
+  const { tenantId } = usePermissions();
+  const kpiQuery = useDashboardKPIs();
+  const { data: kpis, isLoading: kpisLoading } = kpiQuery;
+  const overdueQuery = useOverdueTasks();
+  const { data: overdueTasks } = overdueQuery;
+  const upcomingQuery = useUpcomingTasks();
+  const { data: upcomingTasks } = upcomingQuery;
+  const billingQuery = useBillingKPIs();
+  const { data: billingKPIs } = billingQuery;
 
-  const { data: entityData = [] } = useQuery({
-    queryKey: ["client-entity-breakdown"],
+  const entityQuery = useQuery({
+    queryKey: ["client-entity-breakdown", tenantId],
+    enabled: !!tenantId,
     queryFn: async () => {
       const { data, error } = await supabase.from("clients").select("entity_type").eq("status", "active");
       if (error) throw error;
@@ -86,8 +93,9 @@ export default function Dashboard() {
     staleTime: 5 * 60_000,
   });
 
-  const { data: accountsControl } = useQuery({
-    queryKey: ["dashboard-accounts-control"],
+  const controlQuery = useQuery({
+    queryKey: ["dashboard-accounts-control", tenantId],
+    enabled: !!tenantId,
     queryFn: async () => {
       const [matches, duplicates, judgements, checks] = await Promise.all([
         supabase.from("evidence_matches").select("status"),
@@ -111,6 +119,8 @@ export default function Dashboard() {
     },
   });
 
+  const entityData = entityQuery.data ?? [];
+  const accountsControl = controlQuery.isError ? undefined : controlQuery.data;
   const deadlines = useMemo(() => [
     ...(overdueTasks ?? []).map((task) => ({ date: task.due_date, client: task.client_legal_name ?? "—", title: task.title, status: "overdue", priority: task.priority })),
     ...(upcomingTasks ?? []).map((task) => ({ date: task.due_date, client: task.client_legal_name ?? "—", title: task.title, status: task.status, priority: task.priority })),
@@ -121,21 +131,27 @@ export default function Dashboard() {
     revenue: item.invoices_total,
   }));
 
-  const control = accountsControl ?? { decisions: 0, openMatches: 0, openDuplicates: 0, openJudgements: 0, checklistProgress: 0 };
+  const control = accountsControl;
+  const queries = [kpiQuery, overdueQuery, upcomingQuery, billingQuery, entityQuery, controlQuery];
+  const hasError = queries.some(query => query.isError);
+  const deadlineUnavailable = overdueQuery.isError || upcomingQuery.isError;
+  const deadlinePending = !overdueQuery.data || !upcomingQuery.data;
+  const reliableKpis = kpiQuery.isError ? undefined : kpis;
 
   return (
     <div className="space-y-6">
+      {hasError && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/40 bg-card p-4 text-sm"><span>Some practice data is unavailable. Do not treat missing figures as zero.</span><Button variant="outline" onClick={() => { queries.filter(query => query.isError).forEach(query => { void query.refetch(); }); }}>Retry failed sections</Button></div>}
       <section className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
         <div>
-          <div className="mb-2 flex items-center gap-2 text-xs font-medium text-[#667914]"><span className="h-2 w-2 rounded-full bg-[#91a91e] shadow-[0_0_0_4px_#eaf1cf]" /> Practice is live</div>
+          <div className="mb-2 flex items-center gap-2 text-xs font-medium text-[#667914]"><span className="h-2 w-2 rounded-full bg-[#91a91e] shadow-[0_0_0_4px_#eaf1cf]" /> Practice workspace</div>
           <h1 className="max-w-3xl font-serif text-3xl leading-tight tracking-tight text-foreground md:text-4xl">One clear view of the practice, from client work to final accounts.</h1>
           <p className="mt-2 text-sm text-muted-foreground">Deadlines, evidence decisions, bookkeeping and accounts production—prioritised for action.</p>
         </div>
         <Card className="workspace-panel w-full border-border/80 lg:w-[350px]">
           <CardContent className="p-5">
-            <div className="flex items-center justify-between text-xs"><span className="font-medium">Accounts control readiness</span><span className="font-semibold">{control.checklistProgress}%</span></div>
-            <Progress value={control.checklistProgress} className="mt-3 h-2" />
-            <div className="mt-3 flex items-center justify-between"><p className="text-[11px] text-muted-foreground">{control.decisions} evidence or accounting decisions remain.</p><Button variant="ghost" size="sm" className="h-8 px-2 text-xs" onClick={() => navigate("/review-centre")}>Review <ArrowRight className="ml-1 h-3.5 w-3.5" /></Button></div>
+            <div className="flex items-center justify-between text-xs"><span className="font-medium">Accounts control readiness</span><span className="font-semibold">{control ? `${control.checklistProgress}%` : "Unavailable"}</span></div>
+            {control && <Progress value={control.checklistProgress} className="mt-3 h-2" />}
+            <div className="mt-3 flex items-center justify-between"><p className="text-[11px] text-muted-foreground">{control ? `${control.decisions} evidence or accounting decisions remain.` : "Review data not available."}</p><Button variant="ghost" size="sm" className="h-8 px-2 text-xs" onClick={() => navigate("/review-centre")}>Review <ArrowRight className="ml-1 h-3.5 w-3.5" /></Button></div>
           </CardContent>
         </Card>
       </section>
@@ -143,10 +159,10 @@ export default function Dashboard() {
       <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {kpisLoading ? Array.from({ length: 4 }).map((_, index) => <Skeleton key={index} className="h-40 rounded-[1.25rem]" />) : (
           <>
-            <MetricCard label="Active clients" value={kpis?.active_clients ?? 0} helper={`${kpis?.open_tasks ?? 0} open tasks across the practice`} icon={Users} tone="lime" onClick={() => navigate("/clients")} />
-            <MetricCard label="Overdue work" value={kpis?.overdue_tasks ?? 0} helper={kpis?.overdue_tasks ? "Requires attention today" : "All current deadlines are clear"} icon={Calendar} onClick={() => navigate("/tasks")} />
-            <MetricCard label="VAT returns due" value={kpis?.vat_due_14d ?? 0} helper="Due within the next 14 days" icon={Receipt} tone="amber" onClick={() => navigate("/vat")} />
-            <MetricCard label="AI review queue" value={control.decisions} helper={`${control.openMatches} matches · ${control.openDuplicates} duplicates · ${control.openJudgements} judgements`} icon={FileSearch} onClick={() => navigate("/review-centre")} />
+            <MetricCard label="Active clients" value={reliableKpis?.active_clients ?? "—"} helper={`${reliableKpis?.open_tasks ?? "—"} open tasks across the practice`} icon={Users} tone="lime" onClick={() => navigate("/clients")} />
+            <MetricCard label="Overdue work" value={reliableKpis?.overdue_tasks ?? "—"} helper={!reliableKpis ? "Data unavailable" : reliableKpis.overdue_tasks ? "Requires attention today" : "All current deadlines are clear"} icon={Calendar} onClick={() => navigate("/tasks")} />
+            <MetricCard label="Draft VAT returns" value={reliableKpis?.vat_due_14d ?? "—"} helper="Draft returns awaiting preparation or review" icon={Receipt} tone="amber" onClick={() => navigate("/vat")} />
+            <MetricCard label="AI review queue" value={control?.decisions ?? "—"} helper={control ? `${control.openMatches} matches · ${control?.openDuplicates ?? "—"} duplicates · ${control.openJudgements} judgements` : "Review data unavailable"} icon={FileSearch} onClick={() => navigate("/review-centre")} />
           </>
         )}
       </section>
@@ -158,7 +174,7 @@ export default function Dashboard() {
             <Button variant="ghost" size="sm" onClick={() => navigate("/tasks")}>View all <ArrowRight className="ml-1 h-4 w-4" /></Button>
           </CardHeader>
           <CardContent className="p-0">
-            {deadlines.length === 0 ? <div className="flex min-h-56 flex-col items-center justify-center p-6 text-center text-sm text-muted-foreground"><CheckCircle2 className="mb-3 h-8 w-8 text-[#91a91e]" />No upcoming deadlines. Create tasks with due dates to see them here.</div> : (
+            {deadlineUnavailable || deadlinePending ? <p role="status" className="p-6 text-sm text-muted-foreground">{deadlineUnavailable ? "Deadline data unavailable." : "Loading deadlines…"}</p> : deadlines.length === 0 ? <div className="flex min-h-56 flex-col items-center justify-center p-6 text-center text-sm text-muted-foreground"><CheckCircle2 className="mb-3 h-8 w-8 text-[#91a91e]" />No upcoming deadlines. Create tasks with due dates to see them here.</div> : (
               <>
                 <div className="divide-y divide-border/60 md:hidden">
                   {deadlines.slice(0, 6).map((item, index) => {
@@ -179,24 +195,24 @@ export default function Dashboard() {
 
         <button type="button" onClick={() => navigate("/review-centre")} className="group workspace-panel flex min-h-72 flex-col bg-[#17221f] p-6 text-left text-white shadow-[0_16px_40px_rgba(23,34,31,0.18)] transition hover:-translate-y-0.5">
           <div className="flex items-center justify-between"><span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-white/10"><Sparkles className="h-5 w-5 text-[#d7f560]" /></span><ArrowRight className="h-5 w-5 text-white/40 transition group-hover:translate-x-1" /></div>
-          <div className="mt-auto"><p className="text-2xl font-semibold">{control.decisions} decisions need review</p><p className="mt-3 max-w-sm text-sm leading-6 text-white/55">Invoice matches, possible duplicates, capex and year-end judgements are separated into one controlled queue.</p><div className="mt-5 flex flex-wrap gap-2"><span className="rounded-full bg-white/10 px-3 py-1 text-[11px]">{control.openMatches} evidence matches</span><span className="rounded-full bg-white/10 px-3 py-1 text-[11px]">{control.openDuplicates} duplicates</span></div></div>
+          <div className="mt-auto"><p className="text-2xl font-semibold">{control ? `${control.decisions} decisions need review` : "Review data unavailable"}</p><p className="mt-3 max-w-sm text-sm leading-6 text-white/55">Invoice matches, possible duplicates, capex and year-end judgements are separated into one controlled queue.</p><div className="mt-5 flex flex-wrap gap-2"><span className="rounded-full bg-white/10 px-3 py-1 text-[11px]">{control?.openMatches ?? "—"} evidence matches</span><span className="rounded-full bg-white/10 px-3 py-1 text-[11px]">{control.openDuplicates} duplicates</span></div></div>
         </button>
       </section>
 
       <section className="grid gap-5 lg:grid-cols-3">
         <Card className="workspace-panel lg:col-span-2">
-          <CardHeader><CardTitle className="flex items-center gap-2 text-base"><TrendingUp className="h-4 w-4 text-muted-foreground" /> Monthly revenue</CardTitle></CardHeader>
-          <CardContent>{revenueData.length ? <ResponsiveContainer width="100%" height={250}><BarChart data={revenueData}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="hsl(var(--border))" /><XAxis dataKey="month" tick={{ fontSize: 12 }} axisLine={false} tickLine={false} /><YAxis tick={{ fontSize: 12 }} axisLine={false} tickLine={false} tickFormatter={(value) => `£${(Number(value) / 1000).toFixed(0)}k`} /><Tooltip formatter={(value: number) => [`£${value.toLocaleString()}`, "Revenue"]} /><Bar dataKey="revenue" fill="#91a91e" radius={[8, 8, 0, 0]} /></BarChart></ResponsiveContainer> : <div className="flex h-[250px] items-center justify-center text-sm text-muted-foreground">Revenue will appear when invoices are created.</div>}</CardContent>
+          <CardHeader><CardTitle className="flex items-center gap-2 text-base"><TrendingUp className="h-4 w-4 text-muted-foreground" /> Monthly invoiced totals</CardTitle></CardHeader>
+          <CardContent>{billingQuery.isError || !billingQuery.data ? <p className="p-6 text-sm text-muted-foreground">{billingQuery.isError ? "Billing data unavailable." : "Loading billing data…"}</p> : revenueData.length ? <ResponsiveContainer width="100%" height={250}><BarChart data={revenueData}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="hsl(var(--border))" /><XAxis dataKey="month" tick={{ fontSize: 12 }} axisLine={false} tickLine={false} /><YAxis tick={{ fontSize: 12 }} axisLine={false} tickLine={false} tickFormatter={(value) => `£${(Number(value) / 1000).toFixed(0)}k`} /><Tooltip formatter={(value: number) => [`£${value.toLocaleString()}`, "Invoiced total"]} /><Bar dataKey="revenue" fill="#91a91e" radius={[8, 8, 0, 0]} /></BarChart></ResponsiveContainer> : <div className="flex h-[250px] items-center justify-center text-sm text-muted-foreground">Invoiced totals will appear when invoices are created.</div>}</CardContent>
         </Card>
         <Card className="workspace-panel">
           <CardHeader><CardTitle className="text-base">Client entities</CardTitle></CardHeader>
-          <CardContent>{entityData.length ? <><ResponsiveContainer width="100%" height={190}><PieChart><Pie data={entityData} cx="50%" cy="50%" innerRadius={52} outerRadius={78} dataKey="value" stroke="none">{entityData.map((entry) => <Cell key={entry.name} fill={entry.color} />)}</Pie><Tooltip /></PieChart></ResponsiveContainer><div className="flex flex-wrap justify-center gap-3">{entityData.map((entry) => <span key={entry.name} className="flex items-center gap-1.5 text-xs text-muted-foreground"><span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: entry.color }} />{entry.name}</span>)}</div></> : <div className="flex h-[220px] items-center justify-center text-sm text-muted-foreground">No clients yet.</div>}</CardContent>
+          <CardContent>{entityQuery.isError || !entityQuery.data ? <p className="p-6 text-sm text-muted-foreground">{entityQuery.isError ? "Client data unavailable." : "Loading client data…"}</p> : entityData.length ? <><ResponsiveContainer width="100%" height={190}><PieChart><Pie data={entityData} cx="50%" cy="50%" innerRadius={52} outerRadius={78} dataKey="value" stroke="none">{entityData.map((entry) => <Cell key={entry.name} fill={entry.color} />)}</Pie><Tooltip /></PieChart></ResponsiveContainer><div className="flex flex-wrap justify-center gap-3">{entityData.map((entry) => <span key={entry.name} className="flex items-center gap-1.5 text-xs text-muted-foreground"><span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: entry.color }} />{entry.name}</span>)}</div></> : <div className="flex h-[220px] items-center justify-center text-sm text-muted-foreground">No clients yet.</div>}</CardContent>
         </Card>
       </section>
 
       <section className="grid gap-3 sm:grid-cols-3">
         <Button variant="outline" className="workspace-panel h-auto justify-start p-4" onClick={() => navigate("/accounts")}><BookOpenCheck className="mr-3 h-5 w-5 text-[#667914]" /><span className="text-left"><span className="block font-semibold">Accounts production</span><span className="text-xs font-normal text-muted-foreground">Prepare, review and finalise statements</span></span></Button>
-        <Button variant="outline" className="workspace-panel h-auto justify-start p-4" onClick={() => navigate("/billing")}><Wallet className="mr-3 h-5 w-5 text-[#667914]" /><span className="text-left"><span className="block font-semibold">Billing and payments</span><span className="text-xs font-normal text-muted-foreground">Overdue invoices: {kpis?.overdue_invoices ?? 0}</span></span></Button>
+        <Button variant="outline" className="workspace-panel h-auto justify-start p-4" onClick={() => navigate("/billing")}><Wallet className="mr-3 h-5 w-5 text-[#667914]" /><span className="text-left"><span className="block font-semibold">Billing and payments</span><span className="text-xs font-normal text-muted-foreground">Overdue invoices: {reliableKpis?.overdue_invoices ?? "—"}</span></span></Button>
         <Button variant="outline" className="workspace-panel h-auto justify-start p-4" onClick={() => navigate("/reports")}><TrendingUp className="mr-3 h-5 w-5 text-[#667914]" /><span className="text-left"><span className="block font-semibold">Practice reports</span><span className="text-xs font-normal text-muted-foreground">Workload, billing and client insights</span></span></Button>
       </section>
     </div>
