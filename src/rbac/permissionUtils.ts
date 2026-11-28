@@ -39,7 +39,8 @@ export function can(
   module: string,
   action: string
 ): boolean {
-  return Boolean(permissions?.[module]?.[action]);
+  return Object.prototype.hasOwnProperty.call(PERMISSION_CATALOG, module) &&
+    PERMISSION_CATALOG[module].includes(action) && permissions?.[module]?.[action] === true;
 }
 
 /**

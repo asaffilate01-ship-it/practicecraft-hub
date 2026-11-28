@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { PERMISSION_CATALOG } from "@/rbac/permissionCatalog";
-import type { PermissionsJSON } from "@/rbac/permissionUtils";
+import { can as hasPermission, type PermissionsJSON } from "@/rbac/permissionUtils";
 
 /** Maps app_role enum → roles.name in the tenant roles table */
 const ROLE_ENUM_TO_NAME: Record<string, string> = {
@@ -36,7 +36,7 @@ export function usePermissions(): UsePermissionsResult {
   const { user } = useAuth();
 
   // Step 1: Detect user type using the RPC (handles both staff & portal)
-  const { data: userType, isLoading: loadingType } = useQuery({
+  const { data: identityData, isLoading: loadingType, isError: identityError } = useQuery({
     queryKey: ["user-type-permissions", user?.id],
     queryFn: async () => {
       const { data, error } = await supabase.rpc("get_user_type", {
@@ -49,11 +49,12 @@ export function usePermissions(): UsePermissionsResult {
     staleTime: 5 * 60_000,
   });
 
+  const userType = !identityError && user ? identityData : null;
   const isStaff = userType?.is_staff === true;
   const isPortal = userType?.is_portal === true;
   // Bind role to this practice: the legacy identity RPC returns the first
   // membership and is not sufficient for users with more than one membership.
-  const { data: membership, isLoading: loadingMembership } = useQuery({
+  const { data: membership, isLoading: loadingMembership, isError: membershipError } = useQuery({
     queryKey: ['practice-membership', user?.id, userType?.staff_tenant_id],
     queryFn: async () => {
       const { data, error } = await supabase.from('user_roles').select('role')
@@ -64,17 +65,19 @@ export function usePermissions(): UsePermissionsResult {
     enabled: isStaff && !!user && !!userType?.staff_tenant_id,
     staleTime: 5 * 60_000,
   });
-  const appRole = membership?.role ?? null;
+  const candidateRole = !membershipError ? membership?.role : null;
+  const appRole = candidateRole && ["super_admin", "firm_owner", "manager", "staff", "payroll_officer"].includes(candidateRole) ? candidateRole : null;
   const portalRole = userType?.portal_role as string | null;
   const tenantId = (isStaff ? userType?.staff_tenant_id : userType?.portal_tenant_id) as string | null;
 
   const userKind: UserKind = isStaff ? "staff" : isPortal ? "portal" : "unknown";
 
   // Step 2: For staff users, get role permissions from the roles table
-  const { data: permissions, isLoading: loadingPermissions } = useQuery({
-    queryKey: ["role-permissions", tenantId, appRole],
+  const { data: permissionData, isLoading: loadingPermissions, isError: permissionError } = useQuery({
+    queryKey: ["role-permissions", tenantId, appRole, user?.id],
     queryFn: async () => {
-      const roleName = ROLE_ENUM_TO_NAME[appRole!] || "Staff Accountant";
+      const roleName = ROLE_ENUM_TO_NAME[appRole!];
+      if (!roleName) throw new Error("Unknown staff role");
 
       const { data, error } = await supabase
         .from("roles")
@@ -84,18 +87,17 @@ export function usePermissions(): UsePermissionsResult {
         .limit(1)
         .single();
 
-      if (error) {
-        console.warn("Could not load role permissions, falling back to empty", error);
-        return null;
-      }
+      if (error) throw error;
 
       return data.permissions_json as PermissionsJSON;
     },
-    enabled: isStaff && !!tenantId && !!appRole,
+    enabled: isStaff && !!tenantId && !!appRole && appRole !== "firm_owner" && appRole !== "super_admin",
     staleTime: 5 * 60_000,
   });
 
+  const permissions = !permissionError && appRole ? permissionData : null;
   const can = (module: string, action: string): boolean => {
+    if (!user || !tenantId || identityError || !Object.prototype.hasOwnProperty.call(PERMISSION_CATALOG, module) || !PERMISSION_CATALOG[module].includes(action)) return false;
     // Staff: firm_owner / super_admin → full access to all known modules
     if (isStaff && (appRole === "super_admin" || appRole === "firm_owner")) {
       return PERMISSION_CATALOG[module]?.includes(action) ?? false;
@@ -103,7 +105,7 @@ export function usePermissions(): UsePermissionsResult {
 
     // Staff: other roles → check permissions JSON
     if (isStaff) {
-      return Boolean(permissions?.[module]?.[action]);
+      return !!appRole && hasPermission(permissions, module, action);
     }
 
     // Portal users: only allow portal-specific modules
@@ -112,6 +114,7 @@ export function usePermissions(): UsePermissionsResult {
         // Employees can only see payslips and settings
         return (module === "employee_portal" || module === "payslips") && action === "view";
       }
+      if (portalRole !== "client_admin" && portalRole !== "client_user") return false;
       // client_admin / client_user: portal modules
       const portalModules = ["client_portal", "portal", "documents", "messages", "payslips"];
       return portalModules.includes(module) && (action === "view" || action === "upload");
