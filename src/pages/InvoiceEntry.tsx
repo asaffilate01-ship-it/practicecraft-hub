@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { useMutation, useQueryClient, useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { usePermissions } from "@/hooks/usePermissions";
+import { buildQuickEntry } from "@/lib/quickEntry";
 import { useAuth } from "@/contexts/AuthContext";
 import { useClientContext } from "@/contexts/ClientContext";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -21,6 +23,9 @@ type InvoiceType = "purchase" | "sales" | "petty_cash";
 export default function InvoiceEntry() {
   const queryClient = useQueryClient();
   const { user } = useAuth();
+  const { tenantId, can, loading, userKind } = usePermissions();
+  const canView = !!user && !!tenantId && !loading && userKind === "staff" && can("ledger", "view");
+  const canEdit = canView && can("ledger", "edit");
   const { selectedClientId } = useClientContext();
   const [activeTab, setActiveTab] = useState<InvoiceType>("purchase");
   const [showForm, setShowForm] = useState(false);
@@ -36,33 +41,24 @@ export default function InvoiceEntry() {
     bank_account_id: "",
   });
 
-  const { data: profile } = useQuery({
-    queryKey: ["profile", user?.id],
-    queryFn: async () => {
-      const { data, error } = await supabase.from("profiles").select("tenant_id").eq("id", user!.id).single();
-      if (error) throw error;
-      return data;
-    },
-    enabled: !!user,
-  });
-
   const { data: accounts = [] } = useQuery({
-    queryKey: ["chart_of_accounts", profile?.tenant_id],
+    queryKey: ["quick-entry-accounts", tenantId, user?.id],
     queryFn: async () => {
-      const { data, error } = await supabase.from("chart_of_accounts").select("id, code, name, account_type").order("code");
+      const { data, error } = await supabase.from("chart_of_accounts").select("id, code, name, account_type").eq("tenant_id", tenantId!).eq("is_active", true).order("code");
       if (error) throw error;
       return data;
     },
-    enabled: !!profile?.tenant_id,
+    enabled: canView,
   });
 
-  const { data: recentJournals = [], isLoading } = useQuery({
-    queryKey: ["recent-invoices", profile?.tenant_id, selectedClientId, activeTab],
+  const { data: recentJournals = [], isLoading, isError } = useQuery({
+    queryKey: ["recent-invoices", tenantId, user?.id, selectedClientId, activeTab],
     queryFn: async () => {
       const prefix = activeTab === "purchase" ? "PI-" : activeTab === "sales" ? "SI-" : "PC-";
       let q = supabase
         .from("journal_entries")
         .select("id, entry_date, reference, narration, is_posted, created_at")
+        .eq("tenant_id", tenantId!)
         .like("reference", `${prefix}%`)
         .order("entry_date", { ascending: false })
         .limit(30);
@@ -71,76 +67,36 @@ export default function InvoiceEntry() {
       if (error) throw error;
       return data;
     },
-    enabled: !!profile?.tenant_id,
+    enabled: !!tenantId,
   });
 
   const postMutation = useMutation({
     mutationFn: async () => {
-      if (!profile?.tenant_id || !selectedClientId) throw new Error("Select a client first");
-      const net = Math.round(parseFloat(form.net_amount) * 100);
-      const vat = form.vat_amount ? Math.round(parseFloat(form.vat_amount) * 100) : 0;
-      const gross = net + vat;
-      if (isNaN(net) || net === 0) throw new Error("Enter a valid net amount");
-
+      if (!canEdit || !tenantId || !selectedClientId || !user) throw new Error("Authorised client and ledger editing permission required");
+      const lines = buildQuickEntry(activeTab, form, accounts);
+      const { data: client, error: clientError } = await supabase.from("clients").select("id").eq("tenant_id", tenantId).eq("id", selectedClientId).single();
+      if (clientError || !client) throw new Error("Selected client is not available in this practice");
       const prefix = activeTab === "purchase" ? "PI" : activeTab === "sales" ? "SI" : "PC";
-      const ref = `${prefix}-${Date.now().toString(36).toUpperCase()}`;
-
-      // Create journal entry
-      const { data: journal, error: jErr } = await supabase
-        .from("journal_entries")
-        .insert({
-          tenant_id: profile.tenant_id,
-          client_id: selectedClientId,
-          entry_date: form.date,
-          reference: ref,
-          narration: `${form.supplier_or_customer}: ${form.description}`,
-          is_posted: true,
-        })
-        .select()
-        .single();
+      const ref = `${prefix}-${crypto.randomUUID()}`;
+      // Until a transactional posting RPC is available, only save unposted drafts.
+      const { data: journal, error: jErr } = await supabase.from("journal_entries").insert({
+        tenant_id: tenantId, client_id: selectedClientId, entry_date: form.date,
+        reference: ref, narration: [form.supplier_or_customer.trim(), form.reference.trim(), form.description.trim()].filter(Boolean).join(" · "),
+        is_posted: false, created_by: user.id,
+      }).select("id").single();
       if (jErr) throw jErr;
+      const { error: lErr } = await supabase.from("journal_lines").insert(lines.map(line => ({ ...line, journal_entry_id: journal.id })));
+      if (lErr) throw new Error("Draft header saved but lines could not be confirmed. Check the ledger before retrying; nothing was marked posted.");
 
-      const lines: any[] = [];
-
-      if (activeTab === "purchase") {
-        // Debit expense, credit creditors
-        lines.push({ journal_entry_id: journal.id, account_id: form.account_id, debit: net / 100, credit: 0, description: form.description });
-        if (vat > 0) {
-          const vatAcc = accounts.find(a => a.code === "1300");
-          if (vatAcc) lines.push({ journal_entry_id: journal.id, account_id: vatAcc.id, debit: vat / 100, credit: 0, description: "Input VAT" });
-        }
-        const credAcc = accounts.find(a => a.code === "2000");
-        if (credAcc) lines.push({ journal_entry_id: journal.id, account_id: credAcc.id, debit: 0, credit: gross / 100, description: `${form.supplier_or_customer}` });
-      } else if (activeTab === "sales") {
-        // Debit debtors, credit income
-        const debtAcc = accounts.find(a => a.code === "1100");
-        if (debtAcc) lines.push({ journal_entry_id: journal.id, account_id: debtAcc.id, debit: gross / 100, credit: 0, description: `${form.supplier_or_customer}` });
-        lines.push({ journal_entry_id: journal.id, account_id: form.account_id, debit: 0, credit: net / 100, description: form.description });
-        if (vat > 0) {
-          const vatAcc = accounts.find(a => a.code === "1300");
-          if (vatAcc) lines.push({ journal_entry_id: journal.id, account_id: vatAcc.id, debit: 0, credit: vat / 100, description: "Output VAT" });
-        }
-      } else {
-        // Petty cash: debit expense, credit bank
-        lines.push({ journal_entry_id: journal.id, account_id: form.account_id, debit: gross / 100, credit: 0, description: form.description });
-        if (form.bank_account_id) {
-          lines.push({ journal_entry_id: journal.id, account_id: form.bank_account_id, debit: 0, credit: gross / 100, description: "Petty cash payment" });
-        }
-      }
-
-      if (lines.length > 0) {
-        const { error: lErr } = await supabase.from("journal_lines").insert(lines);
-        if (lErr) throw lErr;
-      }
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["recent-invoices"] });
       queryClient.invalidateQueries({ queryKey: ["journal_entries"] });
       setShowForm(false);
       setForm({ date: new Date().toISOString().slice(0, 10), supplier_or_customer: "", reference: "", description: "", net_amount: "", vat_amount: "", account_id: "", bank_account_id: "" });
-      toast.success(`${activeTab === "purchase" ? "Purchase" : activeTab === "sales" ? "Sales" : "Petty cash"} entry posted`);
+      toast.success("Balanced entry saved as an unposted draft");
     },
-    onError: (e: any) => toast.error(e.message),
+    onError: (e: Error) => { void queryClient.invalidateQueries({ queryKey: ["recent-invoices"] }); void queryClient.invalidateQueries({ queryKey: ["journal_entries"] }); toast.error(e.message); },
   });
 
   const expenseAccounts = accounts.filter(a => a.account_type === "expense");
@@ -160,9 +116,9 @@ export default function InvoiceEntry() {
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Quick Entry</h1>
-          <p className="text-sm text-muted-foreground">Fast invoice and petty cash entry with automatic ledger posting</p>
+          <p className="text-sm text-muted-foreground">Prepare balanced invoice and petty cash drafts. Posting requires a separate controlled workflow.</p>
         </div>
-        <Button className="gap-2" onClick={() => setShowForm(true)} disabled={!selectedClientId}>
+        <Button className="gap-2" onClick={() => setShowForm(true)} disabled={!selectedClientId || !canEdit || postMutation.isPending}>
           <Plus className="w-4 h-4" /> New Entry
         </Button>
       </div>
@@ -182,10 +138,10 @@ export default function InvoiceEntry() {
           <Card>
             <CardHeader>
               <CardTitle className="text-base">{cfg.label}</CardTitle>
-              <CardDescription>Recent entries posted to the ledger</CardDescription>
+              <CardDescription>Recent draft and posted ledger entries</CardDescription>
             </CardHeader>
             <CardContent>
-              {isLoading ? (
+              {isError ? <p role="alert" className="py-8 text-sm text-destructive">Entries unavailable. Retry before creating a duplicate.</p> : isLoading ? (
                 <p className="text-center text-muted-foreground py-8">Loading…</p>
               ) : recentJournals.length === 0 ? (
                 <p className="text-center text-muted-foreground py-8">No entries yet</p>
@@ -216,7 +172,7 @@ export default function InvoiceEntry() {
         </TabsContent>
       </Tabs>
 
-      <Dialog open={showForm} onOpenChange={setShowForm}>
+      <Dialog open={showForm} onOpenChange={open => { if (!postMutation.isPending) setShowForm(open); }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
@@ -274,9 +230,9 @@ export default function InvoiceEntry() {
             )}
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setShowForm(false)}>Cancel</Button>
-            <Button onClick={() => postMutation.mutate()} disabled={!form.supplier_or_customer || !form.net_amount || !form.account_id || postMutation.isPending}>
-              {postMutation.isPending ? "Posting…" : "Post to Ledger"}
+            <Button variant="outline" disabled={postMutation.isPending} onClick={() => setShowForm(false)}>Cancel</Button>
+            <Button onClick={() => postMutation.mutate()} disabled={!canEdit || !selectedClientId || !form.supplier_or_customer || !form.net_amount || !form.account_id || postMutation.isPending}>
+              {postMutation.isPending ? "Saving…" : "Save draft"}
             </Button>
           </DialogFooter>
         </DialogContent>
