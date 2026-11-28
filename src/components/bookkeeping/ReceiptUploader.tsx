@@ -29,8 +29,12 @@ type Props = {
   tenantId: string;
   accounts: Array<{ id: string; code: string; name: string; account_type: string }>;
 };
-const money = (v: number | undefined) =>
-  v == null ? "Requires review" : new Intl.NumberFormat("en-GB", { style: "currency", currency: "GBP" }).format(v / 100);
+const money = (v: number | undefined, currency?: string) => {
+  if (v == null || !Number.isSafeInteger(v)) return "Requires review";
+  if (!currency || !/^[A-Z]{3}$/.test(currency)) return "Currency requires review";
+  try { return new Intl.NumberFormat("en-GB", { style: "currency", currency }).format(v / 100); }
+  catch { return "Currency requires review"; }
+};
 
 export function ReceiptUploader({ clientId, tenantId }: Props) {
   const { user } = useAuth();
@@ -161,9 +165,9 @@ export function ReceiptUploader({ clientId, tenantId }: Props) {
               <dl className="grid grid-cols-2 gap-3 rounded-xl bg-muted/40 p-4">
                 <div><dt className="text-muted-foreground">Receipt date</dt><dd>{result.extraction.receipt_date || "Missing"}</dd></div>
                 <div><dt className="text-muted-foreground">Currency</dt><dd>{result.extraction.currency || "Missing"}</dd></div>
-                <div><dt className="text-muted-foreground">Net</dt><dd>{money(result.extraction.subtotal_pence)}</dd></div>
-                <div><dt className="text-muted-foreground">VAT</dt><dd>{money(result.extraction.vat_pence)}</dd></div>
-                <div className="col-span-2"><dt className="text-muted-foreground">Gross</dt><dd className="font-semibold">{money(result.extraction.total_pence)}</dd></div>
+                <div><dt className="text-muted-foreground">Net</dt><dd>{money(result.extraction.subtotal_pence, result.extraction.currency)}</dd></div>
+                <div><dt className="text-muted-foreground">VAT</dt><dd>{money(result.extraction.vat_pence, result.extraction.currency)}</dd></div>
+                <div className="col-span-2"><dt className="text-muted-foreground">Gross</dt><dd className="font-semibold">{money(result.extraction.total_pence, result.extraction.currency)}</dd></div>
               </dl>
               <p className="text-xs leading-5 text-muted-foreground">
                 No journal entry has been created. AI confidence is not assurance that the receipt, business purpose or VAT treatment is correct.
