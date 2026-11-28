@@ -37,3 +37,21 @@ export function buildQuickEntry(kind: QuickEntryKind, form: {
   }
   return lines;
 }
+
+/** Inspect persisted lines without assuming that a draft header proves completeness. */
+export function inspectQuickEntryLines(lines: readonly { debit: number; credit: number }[] | null | undefined) {
+  if (!lines) return { status: "unknown" as const, debitPence: 0, creditPence: 0 };
+  let debitPence = 0, creditPence = 0;
+  for (const line of lines) {
+    const debit = Math.round(line.debit * 100), credit = Math.round(line.credit * 100);
+    if (!Number.isSafeInteger(debit) || !Number.isSafeInteger(credit) ||
+        Math.abs(line.debit * 100 - debit) > 0.0001 || Math.abs(line.credit * 100 - credit) > 0.0001 ||
+        debit < 0 || credit < 0 || (debit > 0) === (credit > 0)) {
+      return { status: "invalid" as const, debitPence: 0, creditPence: 0 };
+    }
+    debitPence += debit;
+    creditPence += credit;
+    if (!Number.isSafeInteger(debitPence) || !Number.isSafeInteger(creditPence)) return { status: "invalid" as const, debitPence: 0, creditPence: 0 };
+  }
+  return { status: lines.length >= 2 && debitPence > 0 && debitPence === creditPence ? "balanced" as const : "incomplete" as const, debitPence, creditPence };
+}
