@@ -8660,6 +8660,60 @@ export type Database = {
           },
         ]
       }
+      receipt_posting_reviews: {
+        Row: {
+          id: string
+          tenant_id: string
+          client_id: string
+          document_id: string
+          extraction_id: string
+          expense_account_id: string
+          payment_account_id: string
+          gross_pence: number
+          net_pence: number
+          vat_pence: number
+          journal_entry_id: string
+          reviewer_user_id: string
+          review_note: string
+          source_snapshot: Json
+          reviewed_at: string
+        }
+        Insert: {
+          id?: string
+          tenant_id: string
+          client_id: string
+          document_id: string
+          extraction_id: string
+          expense_account_id: string
+          payment_account_id: string
+          gross_pence: number
+          net_pence: number
+          vat_pence: number
+          journal_entry_id: string
+          reviewer_user_id: string
+          review_note: string
+          source_snapshot: Json
+          reviewed_at?: string
+        }
+        Update: {
+          id?: string
+          tenant_id?: string
+          client_id?: string
+          document_id?: string
+          extraction_id?: string
+          expense_account_id?: string
+          payment_account_id?: string
+          gross_pence?: number
+          net_pence?: number
+          vat_pence?: number
+          journal_entry_id?: string
+          reviewer_user_id?: string
+          review_note?: string
+          source_snapshot?: Json
+          reviewed_at?: string
+        }
+        Relationships: []
+      }
       receipt_extractions: {
         Row: {
           client_id: string | null
@@ -11423,6 +11477,18 @@ export type Database = {
       }
     }
     Functions: {
+      get_payroll_preparation_reviews: { Args: { p_run_id: string }; Returns: Json }
+      request_payroll_preparation_review: { Args: { p_run_id: string; p_checks: Json; p_evidence_reference: string }; Returns: string }
+      decide_payroll_preparation_review: { Args: { p_review_id: string; p_decision: string; p_note: string }; Returns: undefined }
+      post_receipt_review: {
+        Args: {
+          p_document_id: string
+          p_expense_account_id: string
+          p_payment_account_id: string
+          p_review_note: string
+        }
+        Returns: string
+      }
       accounts_preparation_checks: {
         Args: { p_period_id: string }
         Returns: Json
