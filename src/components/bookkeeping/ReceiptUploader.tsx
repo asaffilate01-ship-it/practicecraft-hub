@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/contexts/AuthContext";
 import { CapturePause, processCaptureBatch, validateCaptureBatch, type CaptureOutcome } from "@/lib/receiptCapture";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -31,9 +31,10 @@ type Props = {
 };
 const money = (v: number | undefined, currency?: string) => {
   if (v == null || !Number.isSafeInteger(v)) return "Requires review";
-  if (!currency || !/^[A-Z]{3}$/.test(currency)) return "Currency requires review";
-  try { return new Intl.NumberFormat("en-GB", { style: "currency", currency }).format(v / 100); }
-  catch { return "Currency requires review"; }
+  // The existing extraction contract stores GBP pence. Do not infer another
+  // currency's minor-unit scale from the model output.
+  if (currency !== "GBP") return "Currency requires review";
+  return new Intl.NumberFormat("en-GB", { style: "currency", currency }).format(v / 100);
 };
 
 export function ReceiptUploader({ clientId, tenantId }: Props) {
@@ -47,7 +48,10 @@ export function ReceiptUploader({ clientId, tenantId }: Props) {
   const cameraRef = useRef<HTMLInputElement>(null);
   const scope = `${tenantId}:${clientId}:${user?.id ?? ""}`;
   const latest = useRef({ scope, allowed });
-  latest.current = { scope, allowed };
+  useEffect(() => {
+    latest.current = { scope, allowed };
+    return () => { latest.current = { scope, allowed: false }; };
+  }, [scope, allowed]);
   const busy = useRef(false);
   const [batch, setBatch] = useState<{ scope: string; total: number; outcomes: CaptureOutcome<ExtractionResult>[] } | null>(null);
   const [result, setResult] = useState<ExtractionResult | null>(null);
@@ -70,7 +74,8 @@ export function ReceiptUploader({ clientId, tenantId }: Props) {
         method: "POST",
         headers: { Authorization: `Bearer ${session.access_token}` },
         body,
-      });
+        signal: AbortSignal.timeout(90_000),
+      }).catch(() => { throw new CapturePause("Connection interrupted. Check saved receipts before retrying."); });
       const data = await response.json().catch(() => ({}));
       if ([401, 403, 402, 429, 503].includes(response.status)) throw new CapturePause("Extraction paused: check access, provider availability or credits.");
       if (!response.ok) throw new Error(response.status === 409 ? "Duplicate receipt already uploaded." : "Receipt extraction unavailable; verify the review queue before retrying.");
