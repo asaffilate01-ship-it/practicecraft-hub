@@ -1,5 +1,7 @@
 import { useRef, useState } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useAuth } from "@/contexts/AuthContext";
+import { CapturePause, processCaptureBatch, validateCaptureBatch, type CaptureOutcome } from "@/lib/receiptCapture";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -31,21 +33,32 @@ const money = (v: number | undefined) =>
   v == null ? "Requires review" : new Intl.NumberFormat("en-GB", { style: "currency", currency: "GBP" }).format(v / 100);
 
 export function ReceiptUploader({ clientId, tenantId }: Props) {
-  const { tenantId: activeTenantId, can, loading } = usePermissions();
-  const allowed = !loading && !!clientId && !!activeTenantId && activeTenantId === tenantId &&
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
+  const { tenantId: activeTenantId, can, loading, userKind } = usePermissions();
+  const allowed = !!user && userKind === "staff" && !loading && !!clientId && !!activeTenantId && activeTenantId === tenantId &&
     can("documents", "upload") && can("ledger", "view") && can("ocr", "view");
   const navigate = useNavigate();
   const inputRef = useRef<HTMLInputElement>(null);
+  const cameraRef = useRef<HTMLInputElement>(null);
+  const scope = `${tenantId}:${clientId}:${user?.id ?? ""}`;
+  const latest = useRef({ scope, allowed });
+  latest.current = { scope, allowed };
+  const busy = useRef(false);
+  const [batch, setBatch] = useState<{ scope: string; total: number; outcomes: CaptureOutcome<ExtractionResult>[] } | null>(null);
   const [result, setResult] = useState<ExtractionResult | null>(null);
 
   const scan = useMutation({
-    mutationFn: async (file: File) => {
+    mutationFn: async (files: File[]) => {
+      validateCaptureBatch(files);
+      setBatch({ scope, total: files.length, outcomes: [] });
+      return processCaptureBatch(files, async (file) => {
       if (!allowed) throw new Error("Receipt extraction is not authorised in this practice");
       if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) ||
           file.size <= 0 || file.size > 10 * 1024 * 1024)
         throw new Error("Choose a JPEG, PNG or WebP receipt up to 10 MB");
       const { data: { session } } = await supabase.auth.getSession();
-      if (!session?.access_token) throw new Error("Please sign in again before uploading a receipt");
+      if (!session?.access_token || session.user.id !== user?.id || latest.current.scope !== scope || !latest.current.allowed) throw new CapturePause("Session or client changed; batch paused.");
       const body = new FormData();
       body.append("file", file);
       body.append("client_id", clientId);
@@ -55,26 +68,43 @@ export function ReceiptUploader({ clientId, tenantId }: Props) {
         body,
       });
       const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error || "Receipt extraction unavailable");
+      if ([401, 403, 402, 429, 503].includes(response.status)) throw new CapturePause("Extraction paused: check access, provider availability or credits.");
+      if (!response.ok) throw new Error(response.status === 409 ? "Duplicate receipt already uploaded." : "Receipt extraction unavailable; verify the review queue before retrying.");
       if (!data.document_id || !data.extraction) throw new Error("Receipt extraction returned no reviewable draft");
       return data as ExtractionResult;
+      }, () => latest.current.scope === scope && latest.current.allowed, outcome => {
+        setBatch(previous => previous?.scope === scope ? { ...previous, outcomes: [...previous.outcomes, outcome] } : previous);
+      });
     },
-    onSuccess: data => {
-      setResult(data);
-      toast.success("Receipt extracted and saved for human review. Nothing was posted.");
+    onSuccess: outcomes => {
+      void queryClient.invalidateQueries({ queryKey: ["receipt-review-extractions", tenantId] });
+      if (latest.current.scope !== scope || !latest.current.allowed) return;
+      const saved = outcomes.filter(outcome => outcome.status === "saved");
+      if (outcomes.length === 1 && saved[0]?.status === "saved") setResult(saved[0].value);
+      if (saved.length) toast.success(`${saved.length} receipt(s) saved for human review. Nothing was posted.`);
     },
+    onSettled: () => { busy.current = false; },
     onError: (error: Error) => toast.error(error.message),
   });
+
+  const chooseFiles = (files: File[]) => {
+    if (!files.length || busy.current || !allowed) return;
+    try { validateCaptureBatch(files); } catch (error) { toast.error((error as Error).message); return; }
+    busy.current = true;
+    setResult(null);
+    scan.mutate(files);
+  };
+  const visibleBatch = batch?.scope === scope && allowed ? batch : null;
 
   return (
     <>
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <Camera className="h-4 w-4" /> Receipt extraction
+            <Camera className="h-4 w-4" /> TaxLounge Capture
           </CardTitle>
           <CardDescription>
-            Scan a JPEG, PNG or WebP receipt (up to 10 MB). AI output is a draft:
+            Capture a receipt with your camera or upload up to five JPEG, PNG or WebP images (10 MB each). AI output is a draft:
             review the source document, amounts and VAT eligibility before posting.
           </CardDescription>
         </CardHeader>
@@ -83,19 +113,29 @@ export function ReceiptUploader({ clientId, tenantId }: Props) {
             ref={inputRef}
             type="file"
             accept="image/jpeg,image/png,image/webp"
-            aria-label="Choose receipt image"
+            multiple
+            tabIndex={-1}
+            aria-label="Choose receipt images"
             className="sr-only"
             onChange={event => {
-              const file = event.target.files?.[0];
-              if (file) scan.mutate(file);
+              chooseFiles(Array.from(event.target.files ?? []));
               event.currentTarget.value = "";
             }}
           />
-          <Button variant="outline" className="w-full gap-2" disabled={!allowed || scan.isPending}
+          <input ref={cameraRef} type="file" accept="image/jpeg,image/png,image/webp" capture="environment" tabIndex={-1} className="sr-only" aria-label="Capture receipt image" onChange={event => { chooseFiles(Array.from(event.target.files ?? [])); event.currentTarget.value = ""; }} />
+          <div className="grid gap-2 sm:grid-cols-2">
+          <Button className="min-h-11 gap-2" disabled={!allowed || scan.isPending} onClick={() => cameraRef.current?.click()}><Camera className="h-4 w-4" /> Take photo</Button>
+          <Button variant="outline" className="min-h-11 gap-2" disabled={!allowed || scan.isPending}
             onClick={() => inputRef.current?.click()}>
             {scan.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-            {scan.isPending ? "Extracting…" : "Scan receipt for review"}
+            {scan.isPending ? "Extracting…" : "Upload receipts"}
           </Button>
+          </div>
+          {visibleBatch && <div className="rounded-xl border p-3 text-sm space-y-2" role="status" aria-live="polite">
+            <p className="font-medium">{visibleBatch.outcomes.length} of {visibleBatch.total} processed</p>
+            <progress className="w-full" aria-label="Receipt batch progress" max={visibleBatch.total} value={visibleBatch.outcomes.length} />
+            {visibleBatch.outcomes.map(item => <p key={item.index}>Receipt {item.index + 1}: {item.status === "saved" ? "Saved for review" : item.message}</p>)}
+          </div>}
           {!allowed && <p role="status" className="text-xs text-muted-foreground">
             Receipt scanning requires documents.upload, ledger.view and ocr.view for this practice.
           </p>}
@@ -105,7 +145,7 @@ export function ReceiptUploader({ clientId, tenantId }: Props) {
         </CardContent>
       </Card>
 
-      <Dialog open={!!result} onOpenChange={open => { if (!open) setResult(null); }}>
+      <Dialog open={!!result && allowed && visibleBatch != null} onOpenChange={open => { if (!open) setResult(null); }}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
