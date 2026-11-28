@@ -10,7 +10,7 @@ export type Database = {
   // Allows to automatically instantiate createClient with right options
   // instead of createClient<Database, { PostgrestVersion: 'XX' }>(URL, KEY)
   __InternalSupabase: {
-    PostgrestVersion: "14.5"
+    PostgrestVersion: "14.1"
   }
   public: {
     Tables: {
@@ -8660,60 +8660,6 @@ export type Database = {
           },
         ]
       }
-      receipt_posting_reviews: {
-        Row: {
-          id: string
-          tenant_id: string
-          client_id: string
-          document_id: string
-          extraction_id: string
-          expense_account_id: string
-          payment_account_id: string
-          gross_pence: number
-          net_pence: number
-          vat_pence: number
-          journal_entry_id: string
-          reviewer_user_id: string
-          review_note: string
-          source_snapshot: Json
-          reviewed_at: string
-        }
-        Insert: {
-          id?: string
-          tenant_id: string
-          client_id: string
-          document_id: string
-          extraction_id: string
-          expense_account_id: string
-          payment_account_id: string
-          gross_pence: number
-          net_pence: number
-          vat_pence: number
-          journal_entry_id: string
-          reviewer_user_id: string
-          review_note: string
-          source_snapshot: Json
-          reviewed_at?: string
-        }
-        Update: {
-          id?: string
-          tenant_id?: string
-          client_id?: string
-          document_id?: string
-          extraction_id?: string
-          expense_account_id?: string
-          payment_account_id?: string
-          gross_pence?: number
-          net_pence?: number
-          vat_pence?: number
-          journal_entry_id?: string
-          reviewer_user_id?: string
-          review_note?: string
-          source_snapshot?: Json
-          reviewed_at?: string
-        }
-        Relationships: []
-      }
       receipt_extractions: {
         Row: {
           client_id: string | null
@@ -11477,10 +11423,6 @@ export type Database = {
       }
     }
     Functions: {
-      get_payroll_preparation_reviews: { Args: { p_run_id: string }; Returns: Json }
-      request_payroll_preparation_review: { Args: { p_run_id: string; p_checks: Json; p_evidence_reference: string }; Returns: string }
-      decide_payroll_preparation_review: { Args: { p_review_id: string; p_decision: string; p_note: string }; Returns: undefined }
-
       accounts_preparation_checks: {
         Args: { p_period_id: string }
         Returns: Json
@@ -11538,15 +11480,6 @@ export type Database = {
         Returns: boolean
       }
       mark_accounts_prepared: { Args: { p_period_id: string }; Returns: Json }
-      post_receipt_review: {
-        Args: {
-          p_document_id: string
-          p_expense_account_id: string
-          p_payment_account_id: string
-          p_review_note: string
-        }
-        Returns: string
-      }
       post_bank_transaction: {
         Args: { p_transaction_id: string }
         Returns: string
@@ -11625,12 +11558,12 @@ export type Tables<
   DefaultSchemaTableNameOrOptions extends
     | keyof (DefaultSchema["Tables"] & DefaultSchema["Views"])
     | { schema: keyof DatabaseWithoutInternals },
-  TableName extends DefaultSchemaTableNameOrOptions extends {
+  TableName extends (DefaultSchemaTableNameOrOptions extends {
     schema: keyof DatabaseWithoutInternals
   }
     ? keyof (DatabaseWithoutInternals[DefaultSchemaTableNameOrOptions["schema"]]["Tables"] &
         DatabaseWithoutInternals[DefaultSchemaTableNameOrOptions["schema"]]["Views"])
-    : never = never,
+    : never) = never,
 > = DefaultSchemaTableNameOrOptions extends {
   schema: keyof DatabaseWithoutInternals
 }
@@ -11654,11 +11587,11 @@ export type TablesInsert<
   DefaultSchemaTableNameOrOptions extends
     | keyof DefaultSchema["Tables"]
     | { schema: keyof DatabaseWithoutInternals },
-  TableName extends DefaultSchemaTableNameOrOptions extends {
+  TableName extends (DefaultSchemaTableNameOrOptions extends {
     schema: keyof DatabaseWithoutInternals
   }
     ? keyof DatabaseWithoutInternals[DefaultSchemaTableNameOrOptions["schema"]]["Tables"]
-    : never = never,
+    : never) = never,
 > = DefaultSchemaTableNameOrOptions extends {
   schema: keyof DatabaseWithoutInternals
 }
@@ -11679,11 +11612,11 @@ export type TablesUpdate<
   DefaultSchemaTableNameOrOptions extends
     | keyof DefaultSchema["Tables"]
     | { schema: keyof DatabaseWithoutInternals },
-  TableName extends DefaultSchemaTableNameOrOptions extends {
+  TableName extends (DefaultSchemaTableNameOrOptions extends {
     schema: keyof DatabaseWithoutInternals
   }
     ? keyof DatabaseWithoutInternals[DefaultSchemaTableNameOrOptions["schema"]]["Tables"]
-    : never = never,
+    : never) = never,
 > = DefaultSchemaTableNameOrOptions extends {
   schema: keyof DatabaseWithoutInternals
 }
@@ -11704,11 +11637,11 @@ export type Enums<
   DefaultSchemaEnumNameOrOptions extends
     | keyof DefaultSchema["Enums"]
     | { schema: keyof DatabaseWithoutInternals },
-  EnumName extends DefaultSchemaEnumNameOrOptions extends {
+  EnumName extends (DefaultSchemaEnumNameOrOptions extends {
     schema: keyof DatabaseWithoutInternals
   }
     ? keyof DatabaseWithoutInternals[DefaultSchemaEnumNameOrOptions["schema"]]["Enums"]
-    : never = never,
+    : never) = never,
 > = DefaultSchemaEnumNameOrOptions extends {
   schema: keyof DatabaseWithoutInternals
 }
@@ -11721,11 +11654,11 @@ export type CompositeTypes<
   PublicCompositeTypeNameOrOptions extends
     | keyof DefaultSchema["CompositeTypes"]
     | { schema: keyof DatabaseWithoutInternals },
-  CompositeTypeName extends PublicCompositeTypeNameOrOptions extends {
+  CompositeTypeName extends (PublicCompositeTypeNameOrOptions extends {
     schema: keyof DatabaseWithoutInternals
   }
     ? keyof DatabaseWithoutInternals[PublicCompositeTypeNameOrOptions["schema"]]["CompositeTypes"]
-    : never = never,
+    : never) = never,
 > = PublicCompositeTypeNameOrOptions extends {
   schema: keyof DatabaseWithoutInternals
 }
