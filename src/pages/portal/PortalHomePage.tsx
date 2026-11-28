@@ -17,7 +17,7 @@ export default function PortalHomePage() {
   const { user } = useAuth();
 
   // Get portal user's client + tenant
-  const { data: portalUser } = useQuery({
+  const membership = useQuery({
     queryKey: ["portal-user", user?.id],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -34,16 +34,19 @@ export default function PortalHomePage() {
     staleTime: 5 * 60_000,
   });
 
+  const portalUser = membership.isSuccess && !membership.isError ? membership.data : undefined;
   const clientId = portalUser?.client_id;
   const tenantId = portalUser?.tenant_id;
+  const allowed = !!user && !!clientId && !!tenantId && portalUser?.portal_role !== "employee";
 
   // Upcoming deadlines from accounts_periods + tasks
-  const { data: deadlines = [] } = useQuery({
-    queryKey: ["portal-deadlines", clientId],
+  const deadlinesQuery = useQuery({
+    queryKey: ["home-portal-deadlines", tenantId, clientId, user?.id, allowed],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("tasks")
         .select("id, title, due_date, status, priority")
+        .eq("tenant_id", tenantId!)
         .eq("client_id", clientId!)
         .in("status", ["todo", "in_progress", "awaiting_client"])
         .not("due_date", "is", null)
@@ -52,32 +55,34 @@ export default function PortalHomePage() {
       if (error) throw error;
       return data;
     },
-    enabled: !!clientId,
+    enabled: allowed,
   });
 
   // Recent invoices
-  const { data: invoices = [] } = useQuery({
-    queryKey: ["portal-invoices-summary", clientId],
+  const invoicesQuery = useQuery({
+    queryKey: ["home-portal-invoices-summary", tenantId, clientId, user?.id, allowed],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("invoices")
         .select("id, invoice_number, total, status, due_date, issue_date")
+        .eq("tenant_id", tenantId!)
         .eq("client_id", clientId!)
         .order("issue_date", { ascending: false })
         .limit(5);
       if (error) throw error;
       return data;
     },
-    enabled: !!clientId,
+    enabled: allowed,
   });
 
   // Document requests awaiting client
-  const { data: docRequests = [] } = useQuery({
-    queryKey: ["portal-doc-requests", clientId],
+  const docRequestsQuery = useQuery({
+    queryKey: ["home-portal-doc-requests", tenantId, clientId, user?.id, allowed],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("document_requests")
         .select("id, title, due_date, status")
+        .eq("tenant_id", tenantId!)
         .eq("client_id", clientId!)
         .eq("status", "pending")
         .order("due_date", { ascending: true })
@@ -85,39 +90,61 @@ export default function PortalHomePage() {
       if (error) throw error;
       return data;
     },
-    enabled: !!clientId,
+    enabled: allowed,
   });
 
   // Unread message threads
-  const { data: threads = [] } = useQuery({
-    queryKey: ["portal-threads-summary", tenantId, clientId],
+  const threadsQuery = useQuery({
+    queryKey: ["home-portal-threads-summary", tenantId, clientId, user?.id, allowed],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("message_threads")
         .select("id, subject, last_message_at")
+        .eq("tenant_id", tenantId!)
         .eq("client_id", clientId!)
         .order("last_message_at", { ascending: false })
         .limit(3);
       if (error) throw error;
       return data;
     },
-    enabled: !!clientId,
+    enabled: allowed,
   });
 
+  const totals = useQuery({
+    queryKey: ["portal-home-totals", tenantId, clientId, user?.id, allowed],
+    enabled: allowed,
+    queryFn: async () => {
+      const [tasks, docs, bills] = await Promise.all([
+        supabase.from("tasks").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).eq("client_id", clientId!).in("status", ["todo", "in_progress", "awaiting_client"]).not("due_date", "is", null),
+        supabase.from("document_requests").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).eq("client_id", clientId!).eq("status", "pending"),
+        supabase.from("invoices").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).eq("client_id", clientId!).in("status", ["issued", "overdue"]),
+      ]);
+      for (const result of [tasks, docs, bills]) if (result.error || result.count == null) throw new Error("Dashboard counts unavailable");
+      return { deadlines: tasks.count, documents: docs.count, invoices: bills.count };
+    },
+  });
+  const deadlines = deadlinesQuery.isError ? [] : deadlinesQuery.data ?? [];
+  const invoices = invoicesQuery.isError ? [] : invoicesQuery.data ?? [];
+  const docRequests = docRequestsQuery.isError ? [] : docRequestsQuery.data ?? [];
+  const threads = threadsQuery.isError ? [] : threadsQuery.data ?? [];
+  const queries = [deadlinesQuery, invoicesQuery, docRequestsQuery, threadsQuery, totals];
+  const hasError = queries.some(q => q.isError);
   const clientName = (portalUser?.clients as any)?.legal_name ?? "Your Company";
   const practiceName = branding?.practiceName ?? "Your Practice";
-  const openDeadlines = deadlines.length;
-  const pendingDocs = docRequests.length;
-  const unpaidInvoices = invoices.filter((i: any) => i.status === "issued" || i.status === "overdue").length;
+  const openDeadlines = totals.isSuccess && !totals.isError ? totals.data.deadlines : "—";
+  const pendingDocs = totals.isSuccess && !totals.isError ? totals.data.documents : "—";
+  const unpaidInvoices = totals.isSuccess && !totals.isError ? totals.data.invoices : "—";
+  if (!allowed) return <div className="p-4" role="status">{membership.isLoading ? "Loading authorised client workspace…" : "Client workspace unavailable."} {membership.isError && <Button variant="outline" onClick={() => void membership.refetch()}>Retry</Button>}</div>;
 
   return (
-    <div className="p-6 space-y-6">
-      <div className="flex items-start justify-between gap-4">
+    <div className="p-3 sm:p-6 space-y-6">
+      {hasError && <div role="alert" className="rounded-xl border border-destructive/40 p-4 text-sm">Some dashboard information is unavailable. <Button variant="outline" onClick={() => queries.forEach(q => { if (q.isError) void q.refetch(); })}>Retry</Button></div>}
+      <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold text-foreground">Home</h1>
           <p className="text-sm text-muted-foreground">Overview of deadlines, messages, and payments.</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Button variant="outline" size="sm" asChild>
             <Link to="/portal/documents"><Upload className="w-3.5 h-3.5 mr-1.5" /> Upload documents</Link>
           </Button>
@@ -128,7 +155,7 @@ export default function PortalHomePage() {
       </div>
 
       {/* KPI row */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
         <Card>
           <CardContent className="p-4">
             <div className="text-xs text-muted-foreground">Client</div>
@@ -142,7 +169,7 @@ export default function PortalHomePage() {
               <CalendarClock className="w-4 h-4 text-warning" />
             </div>
             <div>
-              <div className="text-xs text-muted-foreground">Open deadlines</div>
+              <div className="text-xs text-muted-foreground">Open dated tasks</div>
               <div className="text-2xl font-semibold">{openDeadlines}</div>
             </div>
           </CardContent>
@@ -164,7 +191,7 @@ export default function PortalHomePage() {
               <AlertTriangle className="w-4 h-4 text-destructive" />
             </div>
             <div>
-              <div className="text-xs text-muted-foreground">Unpaid invoices</div>
+              <div className="text-xs text-muted-foreground">Issued / overdue invoices</div>
               <div className="text-2xl font-semibold">{unpaidInvoices}</div>
             </div>
           </CardContent>
@@ -172,13 +199,13 @@ export default function PortalHomePage() {
       </div>
 
       {/* Document requests (alerts) */}
-      {pendingDocs > 0 && (
+      {docRequests.length > 0 && (
         <Card>
           <CardContent className="p-4">
-            <div className="text-sm font-semibold mb-3">Documents requested by your practice</div>
+            <div className="text-sm font-semibold mb-3">Recent document requests</div>
             <div className="space-y-2">
               {docRequests.map((r: any) => (
-                <div key={r.id} className="flex items-center justify-between gap-3 border rounded-lg p-3">
+                <div key={r.id} className="flex flex-wrap items-center justify-between gap-3 border rounded-lg p-3">
                   <span className="text-sm">{r.title}</span>
                   <div className="flex items-center gap-2">
                     {r.due_date && <DueDatePill dueDate={r.due_date} />}
@@ -201,10 +228,10 @@ export default function PortalHomePage() {
               <span className="text-sm font-semibold">Upcoming deadlines</span>
               <Link to="/portal/deadlines" className="text-sm text-primary hover:underline">View all</Link>
             </div>
-            {deadlines.length === 0 ? (
+            {deadlinesQuery.isError || deadlinesQuery.isPending ? <p className="p-4 text-sm" role="status">{deadlinesQuery.isError ? "Deadlines unavailable." : "Loading deadlines…"}</p> : deadlines.length === 0 ? (
               <div className="py-10 text-center text-muted-foreground">
                 <CheckCircle2 className="w-6 h-6 mx-auto mb-2 opacity-40" />
-                <p className="text-sm">No upcoming deadlines 🎉</p>
+                <p className="text-sm">No open dated tasks recorded.</p>
               </div>
             ) : (
               <>
@@ -229,7 +256,7 @@ export default function PortalHomePage() {
               <span className="text-sm font-semibold">Recent invoices</span>
               <Link to="/portal/invoices" className="text-sm text-primary hover:underline">View all</Link>
             </div>
-            {invoices.length === 0 ? (
+            {invoicesQuery.isError || invoicesQuery.isPending ? <p className="p-4 text-sm" role="status">{invoicesQuery.isError ? "Invoices unavailable." : "Loading invoices…"}</p> : invoices.length === 0 ? (
               <div className="py-10 text-center text-muted-foreground">
                 <FileText className="w-6 h-6 mx-auto mb-2 opacity-40" />
                 <p className="text-sm">No invoices yet.</p>
