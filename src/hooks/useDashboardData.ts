@@ -1,6 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { usePermissions } from "@/hooks/usePermissions";
+import { useAuth } from "@/contexts/AuthContext";
+import { verifiedCount, type DashboardAccess } from "@/lib/dashboardAccess";
 
 export interface DashboardKPIs {
   active_clients: number;
@@ -52,45 +54,45 @@ export interface SubmissionSuccess {
   success_pct_30d: number;
 }
 
-export function useDashboardKPIs() {
-  const { tenantId } = usePermissions();
+export function useDashboardKPIs(access?: DashboardAccess) {
+  const { tenantId, can, loading, userKind } = usePermissions();
+  const { user } = useAuth();
+  const staff = userKind === "staff" && !loading && !!tenantId && !!user?.id;
+  const clients = staff && can("clients", "view") && (access?.clients ?? true);
+  const tasks = staff && can("tasks", "view") && (access?.tasks ?? true);
+  const vat = staff && can("vat", "view") && (access?.vat ?? true);
+  const billing = staff && can("billing", "view") && (access?.billing ?? true);
 
   return useQuery({
-    queryKey: ["dashboard-kpis", tenantId],
-    queryFn: async () => {
-      // Use raw queries against views via RPC or direct table queries
+    queryKey: ["dashboard-kpis", tenantId, user?.id, clients, tasks, vat, billing],
+    queryFn: async (): Promise<Partial<DashboardKPIs>> => {
       const [clientsRes, openTasksRes, overdueTasksRes, vatRes, invoicesRes] = await Promise.all([
-        supabase.from("clients").select("id", { count: "exact", head: true }).eq("status", "active"),
-        supabase.from("tasks").select("id", { count: "exact", head: true }).not("status", "in", '("done","cancelled")'),
-        supabase.from("tasks").select("id", { count: "exact", head: true }).lt("due_date", new Date().toISOString().slice(0, 10)).not("status", "in", '("done","cancelled")'),
-        supabase.from("vat_returns").select("id", { count: "exact", head: true }).eq("status", "draft"),
-        supabase.from("invoices").select("id", { count: "exact", head: true }).eq("status", "overdue"),
+        clients ? supabase.from("clients").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).eq("status", "active") : null,
+        tasks ? supabase.from("tasks").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).not("status", "in", '("done","cancelled")') : null,
+        tasks ? supabase.from("tasks").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).lt("due_date", new Date().toISOString().slice(0, 10)).not("status", "in", '("done","cancelled")') : null,
+        vat ? supabase.from("vat_returns").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).eq("status", "draft") : null,
+        billing ? supabase.from("invoices").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).eq("status", "overdue") : null,
       ]);
-
-      const responses = [clientsRes, openTasksRes, overdueTasksRes, vatRes, invoicesRes];
-      for (const response of responses) {
-        if (response.error) throw response.error;
-        if (response.count == null) throw new Error("Dashboard count unavailable");
-      }
-
       return {
-        active_clients: clientsRes.count || 0,
-        open_tasks: openTasksRes.count || 0,
-        overdue_tasks: overdueTasksRes.count || 0,
-        vat_due_14d: vatRes.count || 0,
-        overdue_invoices: invoicesRes.count || 0,
-      } as DashboardKPIs;
+        active_clients: clientsRes ? verifiedCount(clientsRes) : undefined,
+        open_tasks: openTasksRes ? verifiedCount(openTasksRes) : undefined,
+        overdue_tasks: overdueTasksRes ? verifiedCount(overdueTasksRes) : undefined,
+        vat_due_14d: vatRes ? verifiedCount(vatRes) : undefined,
+        overdue_invoices: invoicesRes ? verifiedCount(invoicesRes) : undefined,
+      };
     },
-    enabled: !!tenantId,
+    enabled: clients || tasks || vat || billing,
     staleTime: 60_000,
   });
 }
 
-export function useOverdueTasks() {
-  const { tenantId } = usePermissions();
+export function useOverdueTasks(allowed = true) {
+  const { tenantId, can, userKind, loading } = usePermissions();
+  const { user } = useAuth();
+  const enabled = allowed && !loading && userKind === "staff" && !!tenantId && !!user?.id && can("tasks", "view");
 
   return useQuery({
-    queryKey: ["overdue-tasks", tenantId],
+    queryKey: ["overdue-tasks", tenantId, user?.id, enabled],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("tasks")
@@ -104,6 +106,7 @@ export function useOverdueTasks() {
           client_id,
           clients(legal_name)
         `)
+        .eq("tenant_id", tenantId!)
         .lt("due_date", new Date().toISOString().slice(0, 10))
         .not("status", "in", '("done","cancelled")')
         .order("due_date", { ascending: true })
@@ -123,20 +126,22 @@ export function useOverdueTasks() {
         assigned_user_name: null, // Would need profiles join
       })) as OverdueTask[];
     },
-    enabled: !!tenantId,
+    enabled,
     staleTime: 60_000,
   });
 }
 
-export function useUpcomingTasks() {
-  const { tenantId } = usePermissions();
+export function useUpcomingTasks(allowed = true) {
+  const { tenantId, can, userKind, loading } = usePermissions();
+  const { user } = useAuth();
+  const enabled = allowed && !loading && userKind === "staff" && !!tenantId && !!user?.id && can("tasks", "view");
   const today = new Date().toISOString().slice(0, 10);
   const future = new Date();
   future.setDate(future.getDate() + 14);
   const futureStr = future.toISOString().slice(0, 10);
 
   return useQuery({
-    queryKey: ["upcoming-tasks", tenantId],
+    queryKey: ["upcoming-tasks", tenantId, user?.id, enabled],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("tasks")
@@ -149,6 +154,7 @@ export function useUpcomingTasks() {
           client_id,
           clients(legal_name)
         `)
+        .eq("tenant_id", tenantId!)
         .gte("due_date", today)
         .lte("due_date", futureStr)
         .not("status", "in", '("done","cancelled")')
@@ -169,20 +175,23 @@ export function useUpcomingTasks() {
         assigned_user_name: null,
       })) as UpcomingTask[];
     },
-    enabled: !!tenantId,
+    enabled,
     staleTime: 60_000,
   });
 }
 
-export function useBillingKPIs() {
-  const { tenantId } = usePermissions();
+export function useBillingKPIs(allowed = true) {
+  const { tenantId, can, userKind, loading } = usePermissions();
+  const { user } = useAuth();
+  const enabled = allowed && !loading && userKind === "staff" && !!tenantId && !!user?.id && can("billing", "view");
 
   return useQuery({
-    queryKey: ["billing-kpis", tenantId],
+    queryKey: ["billing-kpis", tenantId, user?.id, enabled],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("invoices")
         .select("issue_date, total, status")
+        .eq("tenant_id", tenantId!)
         .order("issue_date", { ascending: true });
 
       if (error) throw error;
@@ -205,7 +214,7 @@ export function useBillingKPIs() {
 
       return Object.values(byMonth).slice(-6) as BillingKPI[];
     },
-    enabled: !!tenantId,
+    enabled,
     staleTime: 5 * 60_000,
   });
 }
