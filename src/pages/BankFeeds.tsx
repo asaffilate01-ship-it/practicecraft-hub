@@ -96,7 +96,7 @@ export default function BankFeeds() {
     queryFn: async () => {
       let query = supabase
         .from("bank_transactions")
-        .select("*, bank_connection:bank_connections(account_name, ledger_account_id), suggested_account:chart_of_accounts!bank_transactions_suggested_account_id_fkey(code, name), confirmed_account:chart_of_accounts!bank_transactions_confirmed_account_id_fkey(code, name)")
+        .select("*, bank_connection:bank_connections!bank_transactions_bank_connection_id_fkey(account_name, ledger_account_id), suggested_account:chart_of_accounts!bank_transactions_suggested_account_id_fkey(code, name), confirmed_account:chart_of_accounts!bank_transactions_confirmed_account_id_fkey(code, name)")
         .eq("tenant_id", tenantId!)
         .order("transaction_date", { ascending: false })
         .limit(200);

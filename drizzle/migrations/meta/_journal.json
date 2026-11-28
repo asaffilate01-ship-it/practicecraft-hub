@@ -1,0 +1,41 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1795900134813,
+      "tag": "0000_payroll_preparation_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1795900151428,
+      "tag": "0001_protect_role_definitions",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795900203953,
+      "tag": "0002_taxlounge_bank_role_integrity",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1795900248480,
+      "tag": "0003_taxlounge_receipt_review_posting",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1795900283563,
+      "tag": "0004_taxlounge_sandbox_oauth_consents",
+      "breakpoints": true
+    }
+  ]
+}

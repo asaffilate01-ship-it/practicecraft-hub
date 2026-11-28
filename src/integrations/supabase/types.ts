@@ -788,6 +788,171 @@ export type Database = {
             referencedRelation: "v_practice_dashboard_kpis"
             referencedColumns: ["tenant_id"]
           },
+          {
+            foreignKeyName: "taxlounge_bank_connections_account_fk"
+            columns: ["tenant_id", "ledger_account_id"]
+            isOneToOne: false
+            referencedRelation: "chart_of_accounts"
+            referencedColumns: ["tenant_id", "id"]
+          },
+          {
+            foreignKeyName: "taxlounge_bank_connections_client_fk"
+            columns: ["tenant_id", "client_id"]
+            isOneToOne: false
+            referencedRelation: "clients"
+            referencedColumns: ["tenant_id", "id"]
+          },
+          {
+            foreignKeyName: "taxlounge_bank_connections_client_fk"
+            columns: ["tenant_id", "client_id"]
+            isOneToOne: false
+            referencedRelation: "v_secretarial_due"
+            referencedColumns: ["tenant_id", "client_id"]
+          },
+        ]
+      }
+      bank_oauth_consents: {
+        Row: {
+          account_count: number
+          client_id: string
+          created_at: string
+          disconnected_at: string | null
+          id: string
+          initiated_by: string
+          intent_id: string
+          provider: string
+          scopes: string
+          status: string
+          tenant_id: string
+          token_expires_at: string
+        }
+        Insert: {
+          account_count?: number
+          client_id: string
+          created_at?: string
+          disconnected_at?: string | null
+          id?: string
+          initiated_by: string
+          intent_id: string
+          provider?: string
+          scopes?: string
+          status?: string
+          tenant_id: string
+          token_expires_at: string
+        }
+        Update: {
+          account_count?: number
+          client_id?: string
+          created_at?: string
+          disconnected_at?: string | null
+          id?: string
+          initiated_by?: string
+          intent_id?: string
+          provider?: string
+          scopes?: string
+          status?: string
+          tenant_id?: string
+          token_expires_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "taxlounge_oauth_consent_client_fk"
+            columns: ["tenant_id", "client_id"]
+            isOneToOne: false
+            referencedRelation: "clients"
+            referencedColumns: ["tenant_id", "id"]
+          },
+          {
+            foreignKeyName: "taxlounge_oauth_consent_client_fk"
+            columns: ["tenant_id", "client_id"]
+            isOneToOne: false
+            referencedRelation: "v_secretarial_due"
+            referencedColumns: ["tenant_id", "client_id"]
+          },
+          {
+            foreignKeyName: "taxlounge_oauth_consent_intent_fk"
+            columns: ["intent_id", "tenant_id", "client_id"]
+            isOneToOne: false
+            referencedRelation: "bank_oauth_intents"
+            referencedColumns: ["id", "tenant_id", "client_id"]
+          },
+        ]
+      }
+      bank_oauth_intents: {
+        Row: {
+          client_id: string
+          consumed_at: string | null
+          created_at: string
+          expires_at: string
+          id: string
+          initiated_by: string
+          provider: string
+          redirect_uri: string
+          requested_scopes: string
+          state_digest: string
+          status: string
+          tenant_id: string
+          verifier_ciphertext: string | null
+        }
+        Insert: {
+          client_id: string
+          consumed_at?: string | null
+          created_at?: string
+          expires_at: string
+          id?: string
+          initiated_by: string
+          provider?: string
+          redirect_uri: string
+          requested_scopes?: string
+          state_digest: string
+          status?: string
+          tenant_id: string
+          verifier_ciphertext?: string | null
+        }
+        Update: {
+          client_id?: string
+          consumed_at?: string | null
+          created_at?: string
+          expires_at?: string
+          id?: string
+          initiated_by?: string
+          provider?: string
+          redirect_uri?: string
+          requested_scopes?: string
+          state_digest?: string
+          status?: string
+          tenant_id?: string
+          verifier_ciphertext?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "bank_oauth_intents_tenant_id_fkey"
+            columns: ["tenant_id"]
+            isOneToOne: false
+            referencedRelation: "tenants"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "bank_oauth_intents_tenant_id_fkey"
+            columns: ["tenant_id"]
+            isOneToOne: false
+            referencedRelation: "v_practice_dashboard_kpis"
+            referencedColumns: ["tenant_id"]
+          },
+          {
+            foreignKeyName: "taxlounge_oauth_intent_client_fk"
+            columns: ["tenant_id", "client_id"]
+            isOneToOne: false
+            referencedRelation: "clients"
+            referencedColumns: ["tenant_id", "id"]
+          },
+          {
+            foreignKeyName: "taxlounge_oauth_intent_client_fk"
+            columns: ["tenant_id", "client_id"]
+            isOneToOne: false
+            referencedRelation: "v_secretarial_due"
+            referencedColumns: ["tenant_id", "client_id"]
+          },
         ]
       }
       bank_transactions: {
@@ -924,6 +1089,27 @@ export type Database = {
             isOneToOne: false
             referencedRelation: "v_practice_dashboard_kpis"
             referencedColumns: ["tenant_id"]
+          },
+          {
+            foreignKeyName: "taxlounge_bank_transactions_confirmed_account_fk"
+            columns: ["tenant_id", "confirmed_account_id"]
+            isOneToOne: false
+            referencedRelation: "chart_of_accounts"
+            referencedColumns: ["tenant_id", "id"]
+          },
+          {
+            foreignKeyName: "taxlounge_bank_transactions_connection_fk"
+            columns: ["tenant_id", "client_id", "bank_connection_id"]
+            isOneToOne: false
+            referencedRelation: "bank_connections"
+            referencedColumns: ["tenant_id", "client_id", "id"]
+          },
+          {
+            foreignKeyName: "taxlounge_bank_transactions_suggested_account_fk"
+            columns: ["tenant_id", "suggested_account_id"]
+            isOneToOne: false
+            referencedRelation: "chart_of_accounts"
+            referencedColumns: ["tenant_id", "id"]
           },
         ]
       }
@@ -7867,6 +8053,73 @@ export type Database = {
           },
         ]
       }
+      payroll_preparation_reviews: {
+        Row: {
+          checks: Json
+          evidence_reference: string
+          id: string
+          pay_run_id: string
+          requested_at: string
+          requested_by: string
+          review_note: string | null
+          reviewed_at: string | null
+          reviewed_by: string | null
+          source_snapshot: Json
+          status: string
+          tenant_id: string
+        }
+        Insert: {
+          checks: Json
+          evidence_reference: string
+          id?: string
+          pay_run_id: string
+          requested_at?: string
+          requested_by: string
+          review_note?: string | null
+          reviewed_at?: string | null
+          reviewed_by?: string | null
+          source_snapshot: Json
+          status: string
+          tenant_id: string
+        }
+        Update: {
+          checks?: Json
+          evidence_reference?: string
+          id?: string
+          pay_run_id?: string
+          requested_at?: string
+          requested_by?: string
+          review_note?: string | null
+          reviewed_at?: string | null
+          reviewed_by?: string | null
+          source_snapshot?: Json
+          status?: string
+          tenant_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "payroll_preparation_reviews_pay_run_id_fkey"
+            columns: ["pay_run_id"]
+            isOneToOne: false
+            referencedRelation: "pay_runs"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "payroll_preparation_reviews_tenant_id_fkey"
+            columns: ["tenant_id"]
+            isOneToOne: false
+            referencedRelation: "tenants"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "payroll_preparation_reviews_tenant_id_fkey"
+            columns: ["tenant_id"]
+            isOneToOne: false
+            referencedRelation: "v_practice_dashboard_kpis"
+            referencedColumns: ["tenant_id"]
+          },
+        ]
+      }
       payslips: {
         Row: {
           additions_json: Json
@@ -8764,6 +9017,138 @@ export type Database = {
             isOneToOne: false
             referencedRelation: "v_practice_dashboard_kpis"
             referencedColumns: ["tenant_id"]
+          },
+        ]
+      }
+      receipt_posting_reviews: {
+        Row: {
+          client_id: string
+          document_id: string
+          expense_account_id: string
+          extraction_id: string
+          gross_pence: number
+          id: string
+          journal_entry_id: string
+          net_pence: number
+          payment_account_id: string
+          review_note: string
+          reviewed_at: string
+          reviewer_user_id: string
+          source_snapshot: Json
+          tenant_id: string
+          vat_pence: number
+        }
+        Insert: {
+          client_id: string
+          document_id: string
+          expense_account_id: string
+          extraction_id: string
+          gross_pence: number
+          id?: string
+          journal_entry_id: string
+          net_pence: number
+          payment_account_id: string
+          review_note: string
+          reviewed_at?: string
+          reviewer_user_id: string
+          source_snapshot: Json
+          tenant_id: string
+          vat_pence: number
+        }
+        Update: {
+          client_id?: string
+          document_id?: string
+          expense_account_id?: string
+          extraction_id?: string
+          gross_pence?: number
+          id?: string
+          journal_entry_id?: string
+          net_pence?: number
+          payment_account_id?: string
+          review_note?: string
+          reviewed_at?: string
+          reviewer_user_id?: string
+          source_snapshot?: Json
+          tenant_id?: string
+          vat_pence?: number
+        }
+        Relationships: [
+          {
+            foreignKeyName: "receipt_posting_reviews_client_id_fkey"
+            columns: ["client_id"]
+            isOneToOne: false
+            referencedRelation: "clients"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "receipt_posting_reviews_client_id_fkey"
+            columns: ["client_id"]
+            isOneToOne: false
+            referencedRelation: "v_overdue_tasks"
+            referencedColumns: ["client_id"]
+          },
+          {
+            foreignKeyName: "receipt_posting_reviews_client_id_fkey"
+            columns: ["client_id"]
+            isOneToOne: false
+            referencedRelation: "v_secretarial_due"
+            referencedColumns: ["client_id"]
+          },
+          {
+            foreignKeyName: "receipt_posting_reviews_client_id_fkey"
+            columns: ["client_id"]
+            isOneToOne: false
+            referencedRelation: "v_tasks_due_next_14d"
+            referencedColumns: ["client_id"]
+          },
+          {
+            foreignKeyName: "receipt_posting_reviews_expense_account_id_fkey"
+            columns: ["expense_account_id"]
+            isOneToOne: false
+            referencedRelation: "chart_of_accounts"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "receipt_posting_reviews_journal_entry_id_fkey"
+            columns: ["journal_entry_id"]
+            isOneToOne: false
+            referencedRelation: "journal_entries"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "receipt_posting_reviews_payment_account_id_fkey"
+            columns: ["payment_account_id"]
+            isOneToOne: false
+            referencedRelation: "chart_of_accounts"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "receipt_posting_reviews_tenant_id_fkey"
+            columns: ["tenant_id"]
+            isOneToOne: false
+            referencedRelation: "tenants"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "receipt_posting_reviews_tenant_id_fkey"
+            columns: ["tenant_id"]
+            isOneToOne: false
+            referencedRelation: "v_practice_dashboard_kpis"
+            referencedColumns: ["tenant_id"]
+          },
+          {
+            foreignKeyName: "taxlounge_receipt_review_document_fk"
+            columns: ["tenant_id", "client_id", "document_id"]
+            isOneToOne: false
+            referencedRelation: "documents"
+            referencedColumns: ["tenant_id", "client_id", "id"]
+          },
+          {
+            foreignKeyName: "taxlounge_receipt_review_extraction_fk"
+            columns: ["tenant_id", "client_id", "document_id", "extraction_id"]
+            isOneToOne: false
+            referencedRelation: "receipt_extractions"
+            referencedColumns: ["tenant_id", "client_id", "document_id", "id"]
           },
         ]
       }
@@ -11442,6 +11827,7 @@ export type Database = {
         Args: { p_period_id: string; p_review_statement: string }
         Returns: Json
       }
+      can_manage_practice_roles: { Args: never; Returns: boolean }
       can_portal_view_pay_run: {
         Args: { _run_id: string; _user_id: string }
         Returns: boolean
@@ -11453,6 +11839,14 @@ export type Database = {
       claim_stripe_webhook_event: {
         Args: { p_event_id: string; p_event_type: string; p_livemode: boolean }
         Returns: boolean
+      }
+      decide_payroll_preparation_review: {
+        Args: { p_decision: string; p_note: string; p_review_id: string }
+        Returns: undefined
+      }
+      get_payroll_preparation_reviews: {
+        Args: { p_run_id: string }
+        Returns: Json
       }
       get_portal_client_id: { Args: { _user_id: string }; Returns: string }
       get_portal_role: { Args: { _user_id: string }; Returns: string }
@@ -11480,13 +11874,31 @@ export type Database = {
         Returns: boolean
       }
       mark_accounts_prepared: { Args: { p_period_id: string }; Returns: Json }
+      payroll_review_permission: {
+        Args: { p_action: string }
+        Returns: boolean
+      }
+      payroll_review_snapshot: { Args: { p_run_id: string }; Returns: Json }
       post_bank_transaction: {
         Args: { p_transaction_id: string }
+        Returns: string
+      }
+      post_receipt_review: {
+        Args: {
+          p_document_id: string
+          p_expense_account_id: string
+          p_payment_account_id: string
+          p_review_note: string
+        }
         Returns: string
       }
       reopen_accounts_period: {
         Args: { p_period_id: string; p_reason: string }
         Returns: Json
+      }
+      request_payroll_preparation_review: {
+        Args: { p_checks: Json; p_evidence_reference: string; p_run_id: string }
+        Returns: string
       }
       run_accounts_intelligence: {
         Args: { p_client_id: string; p_period_id: string }
@@ -11502,6 +11914,30 @@ export type Database = {
       }
       seed_tenant: { Args: { p_tenant_id: string }; Returns: undefined }
       seed_year_end_checks: { Args: { p_period_id: string }; Returns: number }
+      taxlounge_bank_permission: {
+        Args: { p_action: string; p_tenant_id: string }
+        Returns: boolean
+      }
+      taxlounge_disconnect_sandbox_consent: {
+        Args: { p_actor_id: string; p_consent_id: string; p_tenant_id: string }
+        Returns: boolean
+      }
+      taxlounge_receipt_permission: {
+        Args: { p_action: string; p_tenant_id: string }
+        Returns: boolean
+      }
+      taxlounge_save_sandbox_consent: {
+        Args: {
+          p_account_count: number
+          p_actor_id: string
+          p_client_id: string
+          p_encrypted_access_token: string
+          p_intent_id: string
+          p_tenant_id: string
+          p_token_expires_at: string
+        }
+        Returns: string
+      }
     }
     Enums: {
       app_role:
