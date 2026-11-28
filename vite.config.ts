@@ -44,7 +44,7 @@ export default defineConfig(({ mode }) => ({
         theme_color: "#18352D",
         background_color: "#18352D",
         display: "standalone",
-        orientation: "portrait-primary",
+        orientation: "any",
         scope: "/",
         start_url: "/",
         categories: ["business", "finance", "productivity"],
