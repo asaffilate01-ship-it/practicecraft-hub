@@ -36,6 +36,13 @@
       "when": 1795900283563,
       "tag": "0004_taxlounge_sandbox_oauth_consents",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1795904951713,
+      "tag": "0005_tighten_plans_presets_tenant_assets",
+      "breakpoints": true
     }
   ]
 }
