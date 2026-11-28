@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useMutation, useQueryClient, useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { usePermissions } from "@/hooks/usePermissions";
-import { buildQuickEntry } from "@/lib/quickEntry";
+import { buildQuickEntry, inspectQuickEntryLines } from "@/lib/quickEntry";
 import { useAuth } from "@/contexts/AuthContext";
 import { useClientContext } from "@/contexts/ClientContext";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -29,6 +29,17 @@ export default function InvoiceEntry() {
   const { selectedClientId } = useClientContext();
   const [activeTab, setActiveTab] = useState<InvoiceType>("purchase");
   const [showForm, setShowForm] = useState(false);
+  const [uncertain, setUncertain] = useState(false);
+  const busy = useRef(false);
+  const scope = `${tenantId}:${selectedClientId}:${user?.id}`;
+  const scopeRef = useRef(scope);
+  useEffect(() => {
+    scopeRef.current = scope;
+    setShowForm(false);
+    setForm({ date: new Date().toISOString().slice(0, 10), supplier_or_customer: "", reference: "", description: "", net_amount: "", vat_amount: "", account_id: "", bank_account_id: "" });
+    setUncertain(false);
+    return () => { scopeRef.current = ""; };
+  }, [scope]);
 
   const [form, setForm] = useState({
     date: new Date().toISOString().slice(0, 10),
@@ -41,7 +52,7 @@ export default function InvoiceEntry() {
     bank_account_id: "",
   });
 
-  const { data: accounts = [] } = useQuery({
+  const { data: accounts = [], isError: accountsError, isSuccess: accountsReady } = useQuery({
     queryKey: ["quick-entry-accounts", tenantId, user?.id],
     queryFn: async () => {
       const { data, error } = await supabase.from("chart_of_accounts").select("id, code, name, account_type").eq("tenant_id", tenantId!).eq("is_active", true).order("code");
@@ -51,31 +62,32 @@ export default function InvoiceEntry() {
     enabled: canView,
   });
 
-  const { data: recentJournals = [], isLoading, isError } = useQuery({
+  const { data: recentJournals = [], isLoading, isError, refetch } = useQuery({
     queryKey: ["recent-invoices", tenantId, user?.id, selectedClientId, activeTab],
     queryFn: async () => {
       const prefix = activeTab === "purchase" ? "PI-" : activeTab === "sales" ? "SI-" : "PC-";
       let q = supabase
         .from("journal_entries")
-        .select("id, entry_date, reference, narration, is_posted, created_at")
+        .select("id, entry_date, reference, narration, is_posted, created_at, journal_lines(debit, credit)")
         .eq("tenant_id", tenantId!)
         .like("reference", `${prefix}%`)
         .order("entry_date", { ascending: false })
         .limit(30);
-      if (selectedClientId) q = q.eq("client_id", selectedClientId);
+      if (!selectedClientId) throw new Error("Select a client");
+      q = q.eq("client_id", selectedClientId);
       const { data, error } = await q;
       if (error) throw error;
       return data;
     },
-    enabled: !!tenantId,
+    enabled: canView && !!selectedClientId,
   });
 
   const postMutation = useMutation({
     mutationFn: async () => {
-      if (!canEdit || !tenantId || !selectedClientId || !user) throw new Error("Authorised client and ledger editing permission required");
+      if (!canEdit || !accountsReady || accountsError || uncertain || scopeRef.current !== scope || !tenantId || !selectedClientId || !user) throw new Error("Authorised client and ledger editing permission required");
       const lines = buildQuickEntry(activeTab, form, accounts);
       const { data: client, error: clientError } = await supabase.from("clients").select("id").eq("tenant_id", tenantId).eq("id", selectedClientId).single();
-      if (clientError || !client) throw new Error("Selected client is not available in this practice");
+      if (clientError || !client || scopeRef.current !== scope) throw new Error("Selected client is not available in this practice");
       const prefix = activeTab === "purchase" ? "PI" : activeTab === "sales" ? "SI" : "PC";
       const ref = `${prefix}-${crypto.randomUUID()}`;
       // Until a transactional posting RPC is available, only save unposted drafts.
@@ -84,14 +96,17 @@ export default function InvoiceEntry() {
         reference: ref, narration: [form.supplier_or_customer.trim(), form.reference.trim(), form.description.trim()].filter(Boolean).join(" · "),
         is_posted: false, created_by: user.id,
       }).select("id").single();
-      if (jErr) throw jErr;
+      if (jErr) { setUncertain(true); throw new Error("Draft creation could not be confirmed. Refresh and check the journal history before entering again."); }
+      if (scopeRef.current !== scope) throw new Error("Client context changed after draft creation. Check the original client ledger.");
       const { error: lErr } = await supabase.from("journal_lines").insert(lines.map(line => ({ ...line, journal_entry_id: journal.id })));
-      if (lErr) throw new Error("Draft header saved but lines could not be confirmed. Check the ledger before retrying; nothing was marked posted.");
+      if (lErr) { if (scopeRef.current === scope) setUncertain(true); throw new Error("Draft header saved but lines could not be confirmed. Check the ledger before retrying; nothing was marked posted."); }
 
     },
+    onSettled: () => { busy.current = false; },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["recent-invoices"] });
       queryClient.invalidateQueries({ queryKey: ["journal_entries"] });
+      if (scopeRef.current !== scope) return;
       setShowForm(false);
       setForm({ date: new Date().toISOString().slice(0, 10), supplier_or_customer: "", reference: "", description: "", net_amount: "", vat_amount: "", account_id: "", bank_account_id: "" });
       toast.success("Balanced entry saved as an unposted draft");
@@ -110,6 +125,18 @@ export default function InvoiceEntry() {
   };
 
   const cfg = tabConfig[activeTab];
+  let preview: ReturnType<typeof buildQuickEntry> | null = null;
+  let previewError = "";
+  if (form.net_amount && accountsReady && !accountsError) {
+    try { preview = buildQuickEntry(activeTab, form, accounts); }
+    catch (error) { previewError = (error as Error).message; }
+  }
+  const money = (amount: number) => new Intl.NumberFormat("en-GB", { style: "currency", currency: "GBP" }).format(amount);
+  const save = () => {
+    if (busy.current || uncertain || !preview || !canEdit) return;
+    busy.current = true;
+    postMutation.mutate();
+  };
 
   return (
     <div className="space-y-6">
@@ -118,7 +145,7 @@ export default function InvoiceEntry() {
           <h1 className="text-2xl font-bold tracking-tight">Quick Entry</h1>
           <p className="text-sm text-muted-foreground">Prepare balanced invoice and petty cash drafts. Posting requires a separate controlled workflow.</p>
         </div>
-        <Button className="gap-2" onClick={() => setShowForm(true)} disabled={!selectedClientId || !canEdit || postMutation.isPending}>
+        <Button className="gap-2" onClick={() => setShowForm(true)} disabled={!selectedClientId || !canEdit || uncertain || !accountsReady || accountsError || postMutation.isPending}>
           <Plus className="w-4 h-4" /> New Entry
         </Button>
       </div>
@@ -127,7 +154,8 @@ export default function InvoiceEntry() {
         <Card><CardContent className="py-8 text-center text-muted-foreground">Select a client to begin</CardContent></Card>
       )}
 
-      <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as InvoiceType)}>
+      {uncertain && <div role="alert" className="rounded-xl border border-destructive/40 p-4 text-sm">A previous save was not confirmed. Inspect the original journal in history before starting another entry. <Button variant="outline" onClick={async () => { const result = await refetch(); if (result.isSuccess) { setShowForm(false); setUncertain(false); } }}>Refresh history and close draft form</Button></div>}
+      {canView && selectedClientId && <Tabs value={activeTab} onValueChange={(v) => { if (!postMutation.isPending && !uncertain) setActiveTab(v as InvoiceType); }}>
         <TabsList>
           <TabsTrigger value="purchase" className="gap-1"><ShoppingCart className="w-3.5 h-3.5" /> Purchase</TabsTrigger>
           <TabsTrigger value="sales" className="gap-1"><FileText className="w-3.5 h-3.5" /> Sales</TabsTrigger>
@@ -156,12 +184,12 @@ export default function InvoiceEntry() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {recentJournals.map((j: any) => (
+                    {recentJournals.map(j => (
                       <TableRow key={j.id}>
                         <TableCell className="text-sm">{new Date(j.entry_date).toLocaleDateString("en-GB")}</TableCell>
                         <TableCell className="font-mono text-xs">{j.reference}</TableCell>
                         <TableCell className="text-sm">{j.narration}</TableCell>
-                        <TableCell><Badge variant={j.is_posted ? "default" : "secondary"}>{j.is_posted ? "Posted" : "Draft"}</Badge></TableCell>
+                        <TableCell><Badge variant={j.is_posted ? "default" : "secondary"}>{j.is_posted ? "Posted" : inspectQuickEntryLines(j.journal_lines).status === "balanced" ? "Balanced draft" : "Needs review"}</Badge></TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
@@ -170,10 +198,10 @@ export default function InvoiceEntry() {
             </CardContent>
           </Card>
         </TabsContent>
-      </Tabs>
+      </Tabs>}
 
-      <Dialog open={showForm} onOpenChange={open => { if (!postMutation.isPending) setShowForm(open); }}>
-        <DialogContent>
+      <Dialog open={showForm && canEdit && !!selectedClientId} onOpenChange={open => { if (!postMutation.isPending) setShowForm(open); }}>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <cfg.icon className="w-4 h-4" /> New {cfg.label.replace(/s$/, "")}
@@ -229,9 +257,12 @@ export default function InvoiceEntry() {
               </div>
             )}
           </div>
+          {accountsError && <p role="alert" className="text-sm text-destructive">Accounts unavailable. Reload before saving.</p>}
+          {previewError && <p role="status" className="text-sm text-muted-foreground">{previewError}</p>}
+          {preview && <div className="rounded-xl border p-3 text-sm space-y-2"><p className="font-semibold">Journal preview (not posted)</p>{preview.map((line, index) => <div key={index} className="flex flex-wrap justify-between gap-2"><span>{accounts.find(a => a.id === line.account_id)?.name}</span><span>{line.debit ? `Dr ${money(line.debit)}` : `Cr ${money(line.credit)}`}</span></div>)}<p className="text-muted-foreground">Verify VAT treatment and evidence independently before posting.</p></div>}
           <DialogFooter>
             <Button variant="outline" disabled={postMutation.isPending} onClick={() => setShowForm(false)}>Cancel</Button>
-            <Button onClick={() => postMutation.mutate()} disabled={!canEdit || !selectedClientId || !form.supplier_or_customer || !form.net_amount || !form.account_id || postMutation.isPending}>
+            <Button onClick={save} disabled={uncertain || !preview || !accountsReady || accountsError || !canEdit || !selectedClientId || !form.supplier_or_customer || !form.net_amount || !form.account_id || postMutation.isPending}>
               {postMutation.isPending ? "Saving…" : "Save draft"}
             </Button>
           </DialogFooter>
