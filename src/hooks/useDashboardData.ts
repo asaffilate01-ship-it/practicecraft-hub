@@ -67,6 +67,12 @@ export function useDashboardKPIs() {
         supabase.from("invoices").select("id", { count: "exact", head: true }).eq("status", "overdue"),
       ]);
 
+      const responses = [clientsRes, openTasksRes, overdueTasksRes, vatRes, invoicesRes];
+      for (const response of responses) {
+        if (response.error) throw response.error;
+        if (response.count == null) throw new Error("Dashboard count unavailable");
+      }
+
       return {
         active_clients: clientsRes.count || 0,
         open_tasks: openTasksRes.count || 0,
