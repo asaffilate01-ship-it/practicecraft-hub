@@ -81,7 +81,7 @@ export default function TenantAdmin() {
   const plans = plansQ.isSuccess && !plansQ.isError ? plansQ.data : [];
   const roleLabels: Record<string, string> = { firm_owner: "Firm Owner", super_admin: "Super Admin", manager: "Manager", staff: "Staff Accountant", payroll_officer: "Payroll Officer", client_user: "Client User", employee: "Employee" };
 
-  if (!allowed) return <Card><CardContent className="p-6 text-sm" role="status">{loading ? "Checking administration permissions…" : "Practice owner administration access is required."}</CardContent>;
+  if (!allowed) return <Card><CardContent className="p-6 text-sm" role="status">{loading ? "Checking administration permissions…" : "Practice owner administration access is required."}</CardContent></Card>;
 
   return (
     <div className="space-y-6">
