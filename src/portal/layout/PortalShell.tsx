@@ -65,9 +65,7 @@ export function PortalShell() {
   const session = buildPortalSession(role, user?.user_metadata?.full_name, user?.email);
 
   function isEnabled(feature: string) {
-    if (feature === "home" || feature === "settings") return true;
-    if (session.role === "employee") return feature === "payslips";
-    return features[feature] !== false;
+    return features[feature] === true;
   }
 
   const initials = session.userName
@@ -107,7 +105,7 @@ export function PortalShell() {
         {/* Support footer */}
         <div className="border-t border-sidebar-border p-3 space-y-1">
           <div className="text-[10px] uppercase tracking-wider text-muted-foreground font-medium">Support</div>
-          <div className="text-xs text-sidebar-foreground">{branding?.supportEmail ?? "support@example.com"}</div>
+          <div className="text-xs text-sidebar-foreground">{branding?.supportEmail ?? "Contact your practice"}</div>
           {branding?.supportPhone && (
             <div className="text-xs text-sidebar-foreground">{branding.supportPhone}</div>
           )}
@@ -153,12 +151,12 @@ export function PortalShell() {
           <Outlet />
         </main>
 
-        <nav className="fixed inset-x-0 bottom-0 z-30 flex items-center overflow-x-auto border-t bg-card px-1 py-1.5 shadow-[0_-8px_24px_rgba(15,23,42,0.08)] md:hidden">
-          {nav.filter((item) => isEnabled(item.feature)).slice(0, 5).map((item) => {
+        <nav aria-label="Portal navigation" className="mobile-safe-bottom fixed inset-x-0 bottom-0 z-30 flex items-center overflow-x-auto border-t bg-card px-1 pt-1.5 shadow-[0_-8px_24px_rgba(15,23,42,0.08)] md:hidden">
+          {nav.filter((item) => isEnabled(item.feature)).map((item) => {
             const active = location.pathname === item.to || location.pathname.startsWith(`${item.to}/`);
             const Icon = item.icon;
             return (
-              <Link key={item.to} to={item.to} className={cn("flex min-w-[72px] flex-1 flex-col items-center gap-1 rounded-lg px-2 py-1.5 text-[10px]", active ? "bg-primary/10 font-semibold text-primary" : "text-muted-foreground")}>
+              <Link key={item.to} to={item.to} aria-current={active ? "page" : undefined} className={cn("flex min-w-[72px] flex-1 flex-col items-center gap-1 rounded-lg px-2 py-1.5 text-[10px]", active ? "bg-primary/10 font-semibold text-primary" : "text-muted-foreground")}>
                 <Icon className="h-4 w-4" />
                 <span>{item.label}</span>
               </Link>
