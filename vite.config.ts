@@ -23,11 +23,7 @@ export default defineConfig(({ mode }) => ({
         maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
         navigateFallbackDenylist: [/^\/~oauth/],
         globPatterns: [
-          "**/*.{css,html,ico,png,svg,woff2}",
-          "assets/index-*.js",
-          "assets/react-dom-*.js",
-          "assets/client-*.js",
-          "assets/jsx-runtime-*.js",
+          "**/*.{js,css,html,ico,png,svg,woff2}",
         ],
         runtimeCaching: [
           {

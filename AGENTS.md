@@ -10,3 +10,4 @@
 8. CI, typecheck, tests, production audit, migrations and real browser accessibility/viewport checks are distinct release gates. Document blockers, do not bypass them.
 9. Use existing Lovable/GitHub branches and PR history; no force push, no fake operational data, no Lovable credit use or production deploy as part of design edits.
 10. Do not rewrite legal email, operator identity, fees, trial entitlement, retention promises or privacy terms without verifying the contractual details.
+11. Keep login eager-loaded, precache versioned route modules, and use the bounded startup recovery plus route error boundary; stale deployments must not cause blank pages or reload loops.

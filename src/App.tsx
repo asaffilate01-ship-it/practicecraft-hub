@@ -10,6 +10,8 @@ import { PermissionGuard } from "@/components/PermissionGuard";
 import { usePermissions } from "@/hooks/usePermissions";
 import { CookieConsent } from "@/components/CookieConsent";
 import { lazy, Suspense } from "react";
+import Login from "@/pages/auth/Login";
+import { RouteErrorBoundary } from "@/components/RouteErrorBoundary";
 
 
 
@@ -87,7 +89,6 @@ const AmlCaseDetail = lazy(() => import("@/pages/AmlCaseDetail"));
 const BillingPlans = lazy(() => import("@/pages/BillingPlans"));
 const RolesManagement = lazy(() => import("@/pages/RolesManagement"));
 const StaffUsersTab = lazy(() => import("@/pages/practice/StaffUsersTab").then((module) => ({ default: module.StaffUsersTab })));
-const Login = lazy(() => import("@/pages/auth/Login"));
 const Signup = lazy(() => import("@/pages/auth/Signup"));
 const PortalSignup = lazy(() => import("@/pages/auth/PortalSignup"));
 const ForgotPassword = lazy(() => import("@/pages/auth/ForgotPassword"));
@@ -398,9 +399,11 @@ const App = () => (
       <AuthProvider>
         <ClientContextProvider>
           <BrowserRouter>
+            <RouteErrorBoundary>
             <Suspense fallback={<div className="flex min-h-screen items-center justify-center bg-background"><div className="h-8 w-8 animate-spin rounded-full border-4 border-primary border-t-transparent" aria-label="Loading workspace" /></div>}>
               <AppRoutes />
             </Suspense>
+            </RouteErrorBoundary>
             <CookieConsent />
           </BrowserRouter>
         </ClientContextProvider>
