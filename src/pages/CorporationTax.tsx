@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/contexts/AuthContext";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useClientContext } from "@/contexts/ClientContext";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -24,12 +25,15 @@ const statusConfig: Record<string, { label: string; variant: "default" | "second
   in_progress: { label: "In Progress", variant: "secondary", icon: Calculator },
   review: { label: "Under Review", variant: "default", icon: FileText },
   approved: { label: "Approved", variant: "default", icon: CheckCircle2 },
-  submitted: { label: "Filed", variant: "default", icon: Send },
+  submitted: { label: "Legacy submission", variant: "default", icon: Send },
   overdue: { label: "Overdue", variant: "destructive", icon: AlertTriangle },
 };
 
 export default function CorporationTax() {
-  const { tenantId } = usePermissions();
+  const { tenantId, can, loading, userKind } = usePermissions();
+  const { user } = useAuth();
+  const allowed = !!tenantId && !!user && !loading && userKind === "staff" && can("accounts", "view");
+  const canEdit = allowed && can("accounts", "edit");
   const { selectedClientId } = useClientContext();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -39,8 +43,8 @@ export default function CorporationTax() {
   const [newPeriodClientId, setNewPeriodClientId] = useState("");
   const [newPeriodStandard, setNewPeriodStandard] = useState("FRS 102 1A");
 
-  const { data: periods = [], isLoading } = useQuery({
-    queryKey: ["ct-periods", tenantId, selectedClientId],
+  const { data: periods = [], isLoading, isError, refetch } = useQuery({
+    queryKey: ["ct-periods", tenantId, user?.id, selectedClientId, allowed],
     queryFn: async () => {
       let q = supabase
         .from("accounts_periods")
@@ -53,22 +57,24 @@ export default function CorporationTax() {
       if (error) throw error;
       return data ?? [];
     },
-    enabled: !!tenantId,
+    enabled: allowed,
   });
 
   const { data: clients = [] } = useQuery({
-    queryKey: ["clients-ltd", tenantId],
+    queryKey: ["clients-ltd", tenantId, user?.id, allowed],
     queryFn: async () => {
-      const { data } = await supabase.from("clients").select("id, legal_name, company_number").eq("status", "active").in("entity_type", ["ltd", "llp"]).order("legal_name");
+      const { data, error } = await supabase.from("clients").select("id, legal_name, company_number").eq("tenant_id", tenantId!).eq("status", "active").eq("entity_type", "ltd").order("legal_name");
+      if (error) throw error;
       return data ?? [];
     },
-    enabled: !!tenantId,
+    enabled: allowed,
   });
 
   const createPeriod = useMutation({
     mutationFn: async () => {
-      const deadline = new Date(newPeriodEnd);
-      deadline.setMonth(deadline.getMonth() + 9);
+      if (!canEdit || !clients.some(client => client.id === newPeriodClientId) || (selectedClientId && selectedClientId !== newPeriodClientId)) throw new Error("Choose an authorised company in the current workspace");
+      const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+      if (!validDate(newPeriodStart) || !validDate(newPeriodEnd) || newPeriodStart > newPeriodEnd) throw new Error("Enter a valid accounting period");
       const { error } = await supabase.from("accounts_periods").insert({
         tenant_id: tenantId!,
         client_id: newPeriodClientId,
@@ -76,7 +82,7 @@ export default function CorporationTax() {
         period_end: newPeriodEnd,
         period_type: "ct600",
         accounts_standard: newPeriodStandard,
-        filing_deadline: deadline.toISOString().split("T")[0],
+        filing_deadline: null,
         status: "not_started",
         ct600_status: "not_started",
       });
@@ -93,27 +99,29 @@ export default function CorporationTax() {
   const inProgress = periods.filter((p: any) => p.ct600_status === "in_progress").length;
   const awaitingFiling = periods.filter((p: any) => p.ct600_status === "approved").length;
   const filed = periods.filter((p: any) => p.ct600_status === "submitted").length;
-  const totalTaxPence = 0; // Would come from tax_computations
+  const count = (value: number) => allowed && !isLoading && !isError ? String(value) : "—";
 
   return (
     <div className="space-y-6">
-      <WorkspacePageHeader eyebrow="Company tax" title="Corporation Tax" description="CT600 preparation, tax computation, review, iXBRL package and filing evidence." actions={<Button className="gap-1.5" onClick={() => setShowNewPeriod(true)}>
+      <WorkspacePageHeader eyebrow="Company tax" title="Corporation Tax" description="CT600 preparation, tax computation, review, iXBRL package and filing evidence." actions={<Button className="gap-1.5" disabled={!canEdit} onClick={() => setShowNewPeriod(true)}>
           <Plus className="w-4 h-4" /> New CT600 Period
         </Button>} />
 
-      <Card className="border-warning/30 bg-warning/5"><CardContent className="flex items-start gap-2 pt-4 text-sm"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" /><p>Preparation only: PracticeCraft does not yet generate or file a valid CT600 with accounts and computation iXBRL. Any existing “filed” status is a legacy workflow record and must be checked against an HMRC receipt.</p></CardContent></Card>
+      <Card className="border-warning/30 bg-warning/5"><CardContent className="flex items-start gap-2 pt-4 text-sm"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" /><p>Preparation only: TaxLounge does not yet generate or file a valid CT600 with accounts and computation iXBRL. Any existing “filed” status is a legacy workflow record and must be checked against an HMRC receipt.</p></CardContent></Card>
 
+      {isError && <div role="alert" className="rounded-xl border border-destructive/40 p-4 text-sm">Corporation Tax data unavailable. <Button variant="outline" onClick={() => void refetch()}>Retry</Button></div>}
+      <p className="text-sm text-muted-foreground">Tax liability is not calculated in this overview. Counts cover up to 200 loaded periods; confirm statutory deadlines independently.</p>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <KPICard title="Total Periods" value={periods.length} change="All CT600 periods" changeType="neutral" icon={FileText} iconColor="bg-muted" />
-        <KPICard title="In Progress" value={inProgress} change="Being prepared" changeType={inProgress > 0 ? "negative" : "positive"} icon={Calculator} iconColor="bg-warning/10" />
-        <KPICard title="Awaiting Filing" value={awaitingFiling} change="Approved, ready to submit" changeType="neutral" icon={Send} iconColor="bg-[hsl(var(--info))]/10" />
-        <KPICard title="Legacy filed status" value={filed} change="Verify against HMRC receipt" changeType="neutral" icon={CheckCircle2} iconColor="bg-[hsl(var(--success))]/10" />
+        <KPICard title="Total Periods" value={count(periods.length)} change="Loaded periods" changeType="neutral" icon={FileText} iconColor="bg-muted" />
+        <KPICard title="In Progress" value={count(inProgress)} change="Being prepared" changeType={inProgress > 0 ? "negative" : "positive"} icon={Calculator} iconColor="bg-warning/10" />
+        <KPICard title="Awaiting Filing" value={count(awaitingFiling)} change="Internal approval; filing not verified" changeType="neutral" icon={Send} iconColor="bg-[hsl(var(--info))]/10" />
+        <KPICard title="Legacy filed status" value={count(filed)} change="Verify against HMRC receipt" changeType="neutral" icon={CheckCircle2} iconColor="bg-[hsl(var(--success))]/10" />
       </div>
 
-      <Tabs defaultValue="active">
+      {allowed && !isError && !isLoading && <Tabs defaultValue="active">
         <TabsList>
           <TabsTrigger value="active">Active ({periods.filter((p: any) => p.ct600_status !== "submitted").length})</TabsTrigger>
-          <TabsTrigger value="filed">Filed ({filed})</TabsTrigger>
+          <TabsTrigger value="filed">Legacy submissions ({count(filed)})</TabsTrigger>
         </TabsList>
 
         <TabsContent value="active">
@@ -123,7 +131,7 @@ export default function CorporationTax() {
               <CardDescription>Corporation tax returns in preparation — click to open in the Accounts Wizard</CardDescription>
             </CardHeader>
             <CardContent>
-              {isLoading ? (
+              {isError ? <p role="alert" className="p-4">Periods unavailable.</p> : isLoading ? (
                 <div className="flex justify-center py-12">
                   <div className="animate-spin w-6 h-6 border-2 border-primary border-t-transparent rounded-full" />
                 </div>
@@ -188,7 +196,7 @@ export default function CorporationTax() {
         <TabsContent value="filed">
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">Filed CT600 Returns</CardTitle>
+              <CardTitle className="text-base">Legacy CT600 submission records</CardTitle>
             </CardHeader>
             <CardContent>
               <Table>
@@ -196,7 +204,7 @@ export default function CorporationTax() {
                   <TableRow>
                     <TableHead>Company</TableHead>
                     <TableHead>Period</TableHead>
-                    <TableHead>Filed Date</TableHead>
+                    <TableHead>Record updated</TableHead>
                     <TableHead>Status</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -210,7 +218,7 @@ export default function CorporationTax() {
                         <TableCell>{p.updated_at?.slice(0, 10)}</TableCell>
                         <TableCell>
                           <Badge variant="default" className="gap-1">
-                            <CheckCircle2 className="w-3 h-3" /> Filed
+                            <CheckCircle2 className="w-3 h-3" /> Unverified
                           </Badge>
                         </TableCell>
                       </TableRow>
@@ -219,7 +227,7 @@ export default function CorporationTax() {
                   {periods.filter((p: any) => p.ct600_status === "submitted").length === 0 && (
                     <TableRow>
                       <TableCell colSpan={4} className="text-center text-muted-foreground py-12">
-                        No CT600 returns filed yet.
+                        No legacy submission records in this view.
                       </TableCell>
                     </TableRow>
                   )}
@@ -228,13 +236,14 @@ export default function CorporationTax() {
             </CardContent>
           </Card>
         </TabsContent>
-      </Tabs>
+      </Tabs>}
 
       {/* New Period Dialog */}
       <Dialog open={showNewPeriod} onOpenChange={setShowNewPeriod}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Create CT600 Period</DialogTitle>
+            <p className="text-sm text-muted-foreground">A filing deadline will need independent verification before use.</p>
           </DialogHeader>
           <div className="space-y-4">
             <div className="space-y-2">
@@ -242,7 +251,7 @@ export default function CorporationTax() {
               <Select value={newPeriodClientId} onValueChange={setNewPeriodClientId}>
                 <SelectTrigger><SelectValue placeholder="Select company" /></SelectTrigger>
                 <SelectContent>
-                  {clients.map((c: any) => (
+                  {clients.filter(c => !selectedClientId || c.id === selectedClientId).map((c: any) => (
                     <SelectItem key={c.id} value={c.id}>{c.legal_name} {c.company_number ? `(${c.company_number})` : ""}</SelectItem>
                   ))}
                 </SelectContent>
@@ -269,7 +278,7 @@ export default function CorporationTax() {
                 </SelectContent>
               </Select>
             </div>
-            <Button className="w-full" onClick={() => createPeriod.mutate()} disabled={!newPeriodClientId || !newPeriodStart || !newPeriodEnd}>
+            <Button className="w-full" onClick={() => createPeriod.mutate()} disabled={!canEdit || createPeriod.isPending || !newPeriodClientId || !newPeriodStart || !newPeriodEnd}>
               Create Period
             </Button>
           </div>
