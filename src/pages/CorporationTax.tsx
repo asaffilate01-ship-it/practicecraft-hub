@@ -33,7 +33,7 @@ export default function CorporationTax() {
   const { tenantId, can, loading, userKind } = usePermissions();
   const { user } = useAuth();
   const allowed = !!tenantId && !!user && !loading && userKind === "staff" && can("accounts", "view");
-  const canEdit = allowed && can("accounts", "edit");
+  const canEdit = allowed && can("accounts", "prepare");
   const { selectedClientId } = useClientContext();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
