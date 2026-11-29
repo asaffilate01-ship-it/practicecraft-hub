@@ -40,17 +40,18 @@ export type LinkedEvidence={id:string;tenant_id:string;client_id:string|null;req
 export function linkedEvidenceCategory(doc:Pick<LinkedEvidence,"folder_path"|"document_type">):EvidenceCategory|null {
   if(doc.folder_path?.startsWith("/portal/")){
     const category=doc.folder_path.slice("/portal/".length);
-    return canonicalIds.has(category)?category as EvidenceCategory:null;
+    const definition=evidenceCategories.find(item=>item.id===category);
+    return definition&&definition.type===doc.document_type?definition.id:null;
   }
   return requestCategory(doc.document_type);
 }
 export function evidenceCoverage(request:RequestScope,documents:readonly LinkedEvidence[]){
   const linked=documents.filter(doc=>doc.tenant_id===request.tenant_id&&doc.client_id===request.client_id&&doc.request_id===request.id);
-  const eligible=linked.filter(doc=>["pending","processed"].includes(doc.status));
+  const eligible=linked.filter(doc=>["pending","processed"].includes(doc.status)&&safeClientDocumentPath(doc.storage_path,request.tenant_id,request.client_id));
   const categories=new Set(eligible.map(linkedEvidenceCategory).filter(Boolean));
   const missing=request.document_types.filter(type=>{const category=requestCategory(type);return !category||!categories.has(category);});
   const duplicates=new Set(linked.map(doc=>doc.id)).size!==linked.length;
-  return {linked,eligible,missing,canFulfil:isOpenRequest(request.status)&&eligible.length>0&&missing.length===0&&!duplicates};
+  return {linked,eligible,missing,canFulfil:isOpenRequest(request.status)&&eligible.length>0&&missing.length===0&&!duplicates&&linked.every(doc=>safeClientDocumentPath(doc.storage_path,request.tenant_id,request.client_id))};
 }
 export function evidenceFingerprint(request:RequestScope,documents:readonly LinkedEvidence[]){
   return JSON.stringify([request.id,request.status,request.document_types,evidenceCoverage(request,documents).linked.map(doc=>[doc.id,doc.updated_at,doc.status,doc.folder_path,doc.document_type,doc.storage_path]).sort((a,b)=>String(a[0]).localeCompare(String(b[0])))]);
