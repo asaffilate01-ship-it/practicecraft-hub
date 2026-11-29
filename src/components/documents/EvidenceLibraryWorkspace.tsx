@@ -11,6 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
+import { FinancialPdfReview } from "./FinancialPdfReview";
 import { FileText, FolderOpen, Upload, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { evidenceCategories, validateEvidenceBatch, type EvidenceCategory } from "@/lib/clientEvidence";
@@ -24,11 +25,12 @@ export function EvidenceLibraryWorkspace({clientId,compact=false}:Props){
   const allowed=!!user&&!!tenantId&&!loading&&userKind==="staff"&&can("documents","view");
   const mayUpload=allowed&&can("documents","upload");
   const mayReceipt=allowed&&can("ledger","view")&&can("ocr","view");
+  const mayPdf=allowed&&can("accounts","view")&&can("accounts","prepare")&&can("ocr","view");
   const scopeKey=allowed?[tenantId,user?.id,clientId??"all"].join(":"):"";
-  return !allowed?<p role="status">{loading?"Checking document permissions…":"Document workspace access unavailable."}</p>:<Library key={scopeKey} tenantId={tenantId!} userId={user!.id} clientId={clientId} compact={compact} mayUpload={mayUpload} mayReceipt={mayReceipt}/>;
+  return !allowed?<p role="status">{loading?"Checking document permissions…":"Document workspace access unavailable."}</p>:<Library key={scopeKey} tenantId={tenantId!} userId={user!.id} clientId={clientId} compact={compact} mayUpload={mayUpload} mayReceipt={mayReceipt} mayPdf={mayPdf}/>;
 }
 
-function Library({tenantId,userId,clientId,compact,mayUpload,mayReceipt}:{tenantId:string;userId:string;clientId:string|null;compact:boolean;mayUpload:boolean;mayReceipt:boolean}){
+function Library({tenantId,userId,clientId,compact,mayUpload,mayReceipt,mayPdf}:{tenantId:string;userId:string;clientId:string|null;compact:boolean;mayUpload:boolean;mayReceipt:boolean;mayPdf:boolean}){
   const qc=useQueryClient();
   const [search,setSearch]=useState("");
   const [filter,setFilter]=useState("all");
@@ -42,6 +44,7 @@ function Library({tenantId,userId,clientId,compact,mayUpload,mayReceipt}:{tenant
   const [busy,setBusy]=useState(false);
   const [uncertain,setUncertain]=useState(false);
   const [opening,setOpening]=useState(false);
+  const [pdfId,setPdfId]=useState<string|null>(null);
   const [download,setDownload]=useState<{id:string;url:string;updatedAt:string}|null>(null);
   const active=useRef(true), sending=useRef(false);
   const latest=useRef(mayUpload);latest.current=mayUpload;
@@ -65,6 +68,8 @@ function Library({tenantId,userId,clientId,compact,mayUpload,mayReceipt}:{tenant
   }});
   const ready=authorisedClient&&documents.isSuccess&&!documents.isError;
   const rows=ready?documents.data.rows:[];
+  const pdfEligible=(row:typeof rows[number])=>mayPdf&&!!row.client_id&&row.mime_type==="application/pdf"&&row.size_bytes>0&&row.size_bytes<=5*1024*1024&&["pending","processed"].includes(row.status)&&["prior_accounts","trial_balance"].includes(libraryCategoryId(row)??"")&&canReadLibraryPath(row,{tenantId,clientId},clientId===null);
+  const pdfSource=rows.find(row=>row.id===pdfId&&pdfEligible(row));
   const receiptIds=rows.filter(row=>row.client_id&&row.document_type==="receipt").map(row=>row.id);
   const extractions=useQuery({queryKey:["library-receipt-extractions",tenantId,userId,clientId,receiptIds.join(",")],enabled:mayReceipt&&ready&&receiptIds.length>0,queryFn:async()=>{
     const result=await supabase.from("receipt_extractions").select("document_id,client_id",{count:"exact"}).eq("tenant_id",tenantId).in("document_id",receiptIds).limit(1000);
@@ -155,9 +160,10 @@ function Library({tenantId,userId,clientId,compact,mayUpload,mayReceipt}:{tenant
       {documents.isError?<div role="alert">Document list unavailable. <Button variant="outline" onClick={()=>void documents.refetch()}>Retry</Button></div>:!ready?<p role="status">Loading authorised documents…</p>:visible.length===0?<p className="text-sm text-muted-foreground">No matching documents visible.</p>:visible.map(row=>{
         const label=libraryCategory(libraryCategoryId(row))?.label??row.document_type.replace(/_/g," ");
         const extracted=mayReceipt&&extractions.isSuccess&&!extractions.isError&&extractions.data.some(e=>e.document_id===row.id&&e.client_id===row.client_id);
-        return <div key={row.id} className="flex flex-wrap items-start justify-between gap-3 rounded-lg border p-3"><div className="min-w-0 flex-1"><div className="flex items-start gap-2"><FileText className="mt-1 h-4 w-4 shrink-0 text-primary"/><p className="text-sm font-medium break-all">{row.filename}</p></div><p className="text-xs text-muted-foreground">{row.client_id?(row.clients?.legal_name??"Client name unavailable"):"General practice evidence"} · {bytes(row.size_bytes)} · {row.created_at.slice(0,10)}</p><div className="mt-2 flex flex-wrap gap-1"><Badge variant="outline">{label}</Badge><Badge variant="secondary">{row.status}</Badge>{row.request_id&&<Badge variant="outline">Request linked</Badge>}{row.tags?.map(tag=><Badge variant="outline" key={tag}>{tag}</Badge>)}</div>{mayReceipt&&row.document_type==="receipt"&&<p className="mt-1 text-xs text-muted-foreground">{extractions.isError?"Extraction status unavailable":extracted?"Recorded receipt extraction available":extractions.isSuccess?"No extraction visible — retain source for review":"Checking extraction status…"}</p>}</div><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" disabled={opening} onClick={()=>void openFile(row)}>Prepare download</Button>{extracted&&<Button asChild variant="outline" size="sm"><Link to={"/receipt-reviews?"+new URLSearchParams({client:row.client_id!,document:row.id})}>Review extraction</Link></Button>}{download?.id===row.id&&download.updatedAt===row.updated_at&&<a href={download.url} target="_blank" rel="noopener noreferrer" className="self-center text-sm underline" onClick={()=>setDownload(null)}>Download (60-second link)</a>}</div></div>;
+        return <div key={row.id} className="flex flex-wrap items-start justify-between gap-3 rounded-lg border p-3"><div className="min-w-0 flex-1"><div className="flex items-start gap-2"><FileText className="mt-1 h-4 w-4 shrink-0 text-primary"/><p className="text-sm font-medium break-all">{row.filename}</p></div><p className="text-xs text-muted-foreground">{row.client_id?(row.clients?.legal_name??"Client name unavailable"):"General practice evidence"} · {bytes(row.size_bytes)} · {row.created_at.slice(0,10)}</p><div className="mt-2 flex flex-wrap gap-1"><Badge variant="outline">{label}</Badge><Badge variant="secondary">{row.status}</Badge>{row.request_id&&<Badge variant="outline">Request linked</Badge>}{row.tags?.map(tag=><Badge variant="outline" key={tag}>{tag}</Badge>)}</div>{mayReceipt&&row.document_type==="receipt"&&<p className="mt-1 text-xs text-muted-foreground">{extractions.isError?"Extraction status unavailable":extracted?"Recorded receipt extraction available":extractions.isSuccess?"No extraction visible — retain source for review":"Checking extraction status…"}</p>}</div><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" disabled={opening} onClick={()=>void openFile(row)}>Prepare download</Button>{pdfEligible(row)&&<Button variant="outline" size="sm" onClick={()=>setPdfId(row.id)}>Review financial PDF</Button>}{extracted&&<Button asChild variant="outline" size="sm"><Link to={"/receipt-reviews?"+new URLSearchParams({client:row.client_id!,document:row.id})}>Review extraction</Link></Button>}{download?.id===row.id&&download.updatedAt===row.updated_at&&<a href={download.url} target="_blank" rel="noopener noreferrer" className="self-center text-sm underline" onClick={()=>setDownload(null)}>Download (60-second link)</a>}</div></div>;
       })}
     </CardContent></Card>
+    {pdfSource&&<FinancialPdfReview key={pdfSource.id+":"+pdfSource.updated_at} source={pdfSource} onClose={()=>setPdfId(null)}/>}
     <Dialog open={showUpload&&mayUpload} onOpenChange={value=>{if(!busy)setShowUpload(value);}}><DialogContent className="sm:max-w-lg max-h-[90dvh] overflow-y-auto"><DialogHeader><DialogTitle>Receive accounting evidence</DialogTitle></DialogHeader><div className="space-y-3">
       <div className="space-y-1"><label className="text-sm font-medium">Destination</label><Select value={destination} disabled={!!clientId||busy||uncertain} onValueChange={setDestination}><SelectTrigger><SelectValue placeholder="Choose a client or general practice folder"/></SelectTrigger><SelectContent>{!clientId&&<SelectItem value="general">General practice evidence (no client)</SelectItem>}{options.map(c=><SelectItem key={c.id} value={c.id}>{c.legal_name}</SelectItem>)}</SelectContent></Select></div>
       <div className="space-y-1"><label className="text-sm font-medium">Evidence category</label><Select value={category} disabled={busy||uncertain} onValueChange={v=>setCategory(v as EvidenceCategory)}><SelectTrigger><SelectValue/></SelectTrigger><SelectContent>{evidenceCategories.map(c=><SelectItem key={c.id} value={c.id}>{c.label}</SelectItem>)}</SelectContent></Select></div>
