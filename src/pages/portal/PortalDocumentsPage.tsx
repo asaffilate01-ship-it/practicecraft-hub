@@ -1,202 +1,206 @@
-import { useState } from "react";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
-import { Card, CardContent } from "@/components/ui/card";
+import { usePermissions } from "@/hooks/usePermissions";
+import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import {
-  Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter
-} from "@/components/ui/dialog";
-import { FolderOpen, Upload, FileText, Image, File, Download } from "lucide-react";
-import { toast } from "@/hooks/use-toast";
+import { FolderOpen, Upload, FileText, Download, Camera } from "lucide-react";
+import { toast } from "sonner";
+import { evidenceCategories, evidenceCategory, evidenceFilename, validateEvidenceBatch, type EvidenceCategory } from "@/lib/clientEvidence";
+import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
 
-const iconForMime = (mime: string) => {
-  if (mime?.startsWith("image/")) return Image;
-  if (mime?.includes("pdf") || mime?.includes("word")) return FileText;
-  return File;
-};
-
-const formatBytes = (bytes: number) => {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / 1048576).toFixed(1)} MB`;
-};
+type Outcome = { name: string; status: "received" | "check" | "not attempted"; detail?: string };
 
 export default function PortalDocumentsPage() {
   const { user } = useAuth();
-  const queryClient = useQueryClient();
-  const [uploadOpen, setUploadOpen] = useState(false);
-  const [uploadType, setUploadType] = useState("receipt");
-  const [selectedFiles, setSelectedFiles] = useState<FileList | null>(null);
+  const { tenantId, userKind, role, loading, can } = usePermissions();
+  const allowed = !!user && !!tenantId && !loading && userKind === "portal" && ["client_admin", "client_user"].includes(role ?? "") && can("documents", "view");
+  const mayUpload = allowed && can("documents", "upload");
+  const qc = useQueryClient();
+  const [params] = useSearchParams();
+  const [category, setCategory] = useState<EvidenceCategory>(evidenceCategory(params.get("category") ?? "receipt").id);
+  const [requestId, setRequestId] = useState(params.get("request") ?? "none");
+  const [files, setFiles] = useState<File[]>([]);
+  const [outcomes, setOutcomes] = useState<Outcome[]>([]);
+  const [search, setSearch] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [reconcile, setReconcile] = useState(false);
+  const sending = useRef(false);
+  const input = useRef<HTMLInputElement>(null);
+  const camera = useRef<HTMLInputElement>(null);
 
-  const { data: portalUser } = useQuery({
-    queryKey: ["portal-user", user?.id],
+  const membership = useQuery({
+    queryKey: ["portal-evidence-membership", tenantId, user?.id, role, allowed],
+    enabled: allowed,
     queryFn: async () => {
-      const { data, error } = await supabase
-        .from("portal_users")
-        .select("tenant_id, client_id")
-        .eq("user_id", user!.id)
-        .eq("status", "active")
-        .single();
+      const { data, error } = await supabase.from("portal_users").select("tenant_id, client_id, portal_role")
+        .eq("user_id", user!.id).eq("tenant_id", tenantId!).eq("status", "active").eq("portal_role", role!).single();
+      if (error || !data?.client_id) throw error ?? new Error("Client workspace unavailable");
+      return data;
+    },
+  });
+  const clientId = allowed && membership.isSuccess && !membership.isError ? membership.data.client_id : null;
+  const scope = mayUpload && clientId ? `${tenantId}:${clientId}:${user?.id}` : "";
+  const scopeRef = useRef(scope);
+  useEffect(() => {
+    scopeRef.current = scope;
+    setFiles([]);
+    setOutcomes([]);
+    setReconcile(false);
+    if (input.current) input.current.value = "";
+    if (camera.current) camera.current.value = "";
+    return () => { scopeRef.current = ""; };
+  }, [scope]);
+  const ready = allowed && !!clientId;
+
+  const documents = useQuery({
+    queryKey: ["portal-documents", tenantId, clientId, user?.id, ready],
+    enabled: ready,
+    queryFn: async () => {
+      const { data, error } = await supabase.from("documents")
+        .select("id, filename, document_type, folder_path, mime_type, status, size_bytes, created_at, storage_path, request_id")
+        .eq("tenant_id", tenantId!).eq("client_id", clientId!).order("created_at", { ascending: false }).limit(200);
       if (error) throw error;
       return data;
     },
-    enabled: !!user,
   });
-
-  const { data: documents = [], isLoading } = useQuery({
-    queryKey: ["portal-documents", portalUser?.client_id],
+  const requests = useQuery({
+    queryKey: ["portal-evidence-requests", tenantId, clientId, user?.id, ready],
+    enabled: ready,
     queryFn: async () => {
-      const { data, error } = await supabase
-        .from("documents")
-        .select("*")
-        .eq("client_id", portalUser!.client_id!)
-        .order("created_at", { ascending: false });
+      const { data, error } = await supabase.from("document_requests").select("id, title, description, due_date, document_types")
+        .eq("tenant_id", tenantId!).eq("client_id", clientId!).eq("status", "pending").order("due_date", { ascending: true }).limit(100);
       if (error) throw error;
       return data;
     },
-    enabled: !!portalUser?.client_id,
   });
+  const visibleRequests = requests.isSuccess && !requests.isError ? requests.data : [];
+  const validRequest = requestId === "none" || visibleRequests.some(r => r.id === requestId);
+  const chooseFiles = (incoming: FileList | null) => {
+    if (busy || sending.current || reconcile) return;
+    const selected = Array.from(incoming ?? []);
+    if (!selected.length) return;
+    try {
+      validateEvidenceBatch(selected);
+      setFiles(selected);
+      setOutcomes([]);
+    } catch (error) {
+      setFiles([]);
+      toast.error((error as Error).message);
+    }
+  };
+  const refresh = async () => {
+    await Promise.all([qc.invalidateQueries({ queryKey: ["portal-documents"] }), qc.invalidateQueries({ queryKey: ["portal-home-totals"] }), qc.invalidateQueries({ queryKey: ["portal-evidence-requests"] })]);
+  };
 
-  const uploadMut = useMutation({
-    mutationFn: async () => {
-      if (!selectedFiles?.length) throw new Error("No files selected");
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) throw new Error("Not authenticated");
-      if (!portalUser?.tenant_id || !portalUser.client_id) throw new Error("No active client portal link");
-
-      for (let i = 0; i < selectedFiles.length; i++) {
-        const file = selectedFiles[i];
-        const path = `${portalUser.tenant_id}/${portalUser.client_id}/portal/${Date.now()}_${file.name}`;
-
-        const { error: storageError } = await supabase.storage.from("client-documents").upload(path, file);
-        if (storageError) throw storageError;
-
-        const { error: dbError } = await supabase.from("documents").insert({
-          tenant_id: portalUser.tenant_id,
-          client_id: portalUser.client_id,
-          uploaded_by_user_id: user.id,
-          filename: file.name,
-          mime_type: file.type || "application/octet-stream",
-          size_bytes: file.size,
-          storage_path: path,
-          document_type: uploadType,
-          status: "pending",
-          folder_path: "/portal",
-        });
-        if (dbError) throw dbError;
+  const upload = async () => {
+    if (!scope || scopeRef.current !== scope || !mayUpload || !validRequest || reconcile || sending.current || !files.length || !clientId || !user || !tenantId) return;
+    let batch: ReturnType<typeof validateEvidenceBatch>;
+    try { batch = validateEvidenceBatch(files); } catch (error) { toast.error((error as Error).message); return; }
+    sending.current = true;
+    setBusy(true);
+    setOutcomes([]);
+    const results: Outcome[] = [];
+    let stopped = false;
+    try {
+      const auth = await supabase.auth.getUser();
+      if (auth.error || auth.data.user?.id !== user.id || scopeRef.current !== scope) throw new Error("Your session changed. Sign in again.");
+      const active = await supabase.from("portal_users").select("client_id, tenant_id, portal_role").eq("user_id", user.id)
+        .eq("tenant_id", tenantId).eq("client_id", clientId).eq("status", "active").eq("portal_role", role!).single();
+      if (active.error || !active.data) throw new Error("Your client access could not be confirmed.");
+      const chosen = evidenceCategory(category);
+      if (requestId !== "none") {
+        const request = await supabase.from("document_requests").select("id, document_types").eq("tenant_id", tenantId).eq("client_id", clientId).eq("id", requestId).eq("status", "pending").single();
+        if (request.error || !request.data) throw new Error("The request is no longer available. Refresh before uploading.");
+        if (request.data.document_types.length && !request.data.document_types.includes(chosen.type) && !request.data.document_types.includes(chosen.id)) throw new Error("Choose a document category accepted by this request.");
       }
-    },
-    onSuccess: () => {
-      toast({ title: "Uploaded", description: "Your documents have been uploaded successfully." });
-      queryClient.invalidateQueries({ queryKey: ["portal-documents", portalUser?.client_id] });
-      setUploadOpen(false);
-      setSelectedFiles(null);
-    },
-    onError: (err: Error) => {
-      toast({ title: "Upload failed", description: err.message, variant: "destructive" });
-    },
-  });
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        if (stopped || scopeRef.current !== scope) { results.push({ name: file.name, status: "not attempted" }); continue; }
+        const id = crypto.randomUUID();
+        const storagePath = `${tenantId}/${clientId}/portal/${chosen.id}/${id}_${evidenceFilename(file.name)}`;
+        try {
+          const stored = await supabase.storage.from("client-documents").upload(storagePath, file, { contentType: batch[i].mime, upsert: false });
+          if (stored.error) throw stored.error;
+          if (scopeRef.current !== scope) throw new Error("Client context changed");
+          const saved = await supabase.from("documents").insert({
+            id, tenant_id: tenantId, client_id: clientId, uploaded_by_user_id: user.id,
+            filename: file.name, mime_type: batch[i].mime, size_bytes: file.size, storage_path: storagePath,
+            document_type: chosen.type, status: "pending", folder_path: `/portal/${chosen.id}`,
+            request_id: requestId === "none" ? null : requestId,
+          }).select("id").single();
+          if (saved.error || !saved.data) throw saved.error ?? new Error("Upload record not confirmed");
+          results.push({ name: file.name, status: "received" });
+        } catch {
+          stopped = true;
+          results.push({ name: file.name, status: "check", detail: "Save could not be confirmed. Check with your practice before resending." });
+        }
+        if (scopeRef.current === scope) setOutcomes([...results]);
+      }
+      if (scopeRef.current === scope) {
+        setOutcomes(results);
+        setFiles([]);
+        setReconcile(stopped);
+        if (input.current) input.current.value = "";
+        if (camera.current) camera.current.value = "";
+        if (!stopped) toast.success("Documents received for review. They have not been posted to your accounts.");
+      }
+    } catch (error) {
+      if (scopeRef.current === scope) toast.error(error instanceof Error ? error.message : "Upload unavailable");
+    } finally {
+      sending.current = false;
+      setBusy(false);
+      await refresh();
+    }
+  };
+  const rows = (documents.isSuccess && !documents.isError ? documents.data : []).filter(d => d.filename.toLowerCase().includes(search.toLowerCase()));
+  const download = async (doc: typeof rows[number]) => {
+    if (!ready || !user || !clientId || !doc.storage_path.startsWith(`${tenantId}/${clientId}/`)) { toast.error("Ask your practice to provide this document securely."); return; }
+    const identity = await supabase.auth.getUser();
+    if (identity.error || identity.data.user?.id !== user.id) { toast.error("Sign in again."); return; }
+    const signed = await supabase.storage.from("client-documents").createSignedUrl(doc.storage_path, 60);
+    if (signed.error || !signed.data?.signedUrl) { toast.error("Document unavailable."); return; }
+    if (scopeRef.current === scope && scope) window.open(signed.data.signedUrl, "_blank", "noopener,noreferrer");
+  };
 
-  return (
-    <div className="p-6 space-y-6">
-      <div className="flex items-start justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold text-foreground">Documents</h1>
-          <p className="text-sm text-muted-foreground">Upload and view your shared documents.</p>
-        </div>
-        <Button size="sm" onClick={() => setUploadOpen(true)}>
-          <Upload className="w-4 h-4 mr-1" /> Upload
-        </Button>
-      </div>
+  if (!ready) return <div className="p-4" role="status">{loading || (allowed && membership.isPending) ? "Loading your secure document workspace…" : "Document workspace unavailable."}{membership.isError && <Button variant="outline" onClick={() => void membership.refetch()}>Retry</Button>}</div>;
 
-      {isLoading ? (
-        <div className="space-y-3">
-          {Array.from({ length: 3 }).map((_, i) => (
-            <div key={i} className="h-14 rounded-lg bg-muted animate-pulse" />
-          ))}
-        </div>
-      ) : documents.length === 0 ? (
-        <Card>
-          <CardContent className="p-12 flex flex-col items-center justify-center text-center gap-3">
-            <FolderOpen className="w-12 h-12 text-muted-foreground" />
-            <p className="text-sm text-muted-foreground">No documents yet. Upload receipts, bank statements, and other files here.</p>
-            <Button variant="outline" size="sm" onClick={() => setUploadOpen(true)}>
-              Upload your first document
-            </Button>
-          </CardContent>
-        </Card>
-      ) : (
-        <div className="space-y-1">
-          {documents.map((doc: any) => {
-            const Icon = iconForMime(doc.mime_type);
-            return (
-              <div key={doc.id} className="flex items-center justify-between p-3 rounded-lg border hover:bg-muted/50">
-                <div className="flex items-center gap-3">
-                  <Icon className="w-4 h-4 text-muted-foreground" />
-                  <div>
-                    <p className="text-sm font-medium">{doc.filename}</p>
-                    <p className="text-xs text-muted-foreground">
-                      {formatBytes(doc.size_bytes)} · {new Date(doc.created_at).toLocaleDateString("en-GB")}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Badge variant="secondary" className="text-xs capitalize">{doc.document_type.replace(/_/g, " ")}</Badge>
-                  <Badge variant={doc.status === "processed" ? "default" : "secondary"} className="text-xs capitalize">{doc.status}</Badge>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7"
-                    onClick={async () => {
-                      const { data } = await supabase.storage.from("client-documents").createSignedUrl(doc.storage_path, 60);
-                      if (data?.signedUrl) window.open(data.signedUrl, "_blank");
-                    }}
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                  </Button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      <Dialog open={uploadOpen} onOpenChange={setUploadOpen}>
-        <DialogContent>
-          <DialogHeader><DialogTitle>Upload Documents</DialogTitle></DialogHeader>
-          <div className="space-y-4 py-2">
-            <div>
-              <Label>Files</Label>
-              <Input type="file" multiple onChange={(e) => setSelectedFiles(e.target.files)} className="mt-1" />
-            </div>
-            <div>
-              <Label>Document Type</Label>
-              <Select value={uploadType} onValueChange={setUploadType}>
-                <SelectTrigger className="mt-1"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="receipt">Receipt</SelectItem>
-                  <SelectItem value="invoice">Invoice</SelectItem>
-                  <SelectItem value="bank_statement">Bank Statement</SelectItem>
-                  <SelectItem value="id_document">ID Document</SelectItem>
-                  <SelectItem value="correspondence">Correspondence</SelectItem>
-                  <SelectItem value="other">Other</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
+  return <div className="space-y-5 p-3 sm:p-6">
+    <WorkspacePageHeader eyebrow="Client workspace" title="Send documents" description="Send your financial records securely to your accounting team. Uploads remain pending until the practice checks them." />
+    <div className="grid gap-4 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
+      <Card className="workspace-panel"><CardHeader><CardTitle className="text-base">1. Choose evidence</CardTitle><CardDescription>Choose a category so your bookkeeper or accountant can identify the records.</CardDescription></CardHeader>
+        <CardContent className="space-y-4"><div className="grid grid-cols-1 gap-2 sm:grid-cols-2">{evidenceCategories.map(item =>
+          <button type="button" key={item.id} disabled={busy || !mayUpload || reconcile} aria-pressed={category === item.id} onClick={() => setCategory(item.id)}
+            className={`min-h-16 rounded-lg border p-3 text-left focus-visible:ring-2 focus-visible:ring-ring ${category === item.id ? "border-primary bg-primary/5" : "hover:bg-muted/40"}`}><span className="block text-sm font-semibold">{item.label}</span><span className="block text-xs text-muted-foreground">{item.hint}</span></button>)}</div>
+          <div className="space-y-2"><Label htmlFor="evidence-request">Link an outstanding request (optional)</Label><Select value={requestId} onValueChange={setRequestId} disabled={busy || reconcile || !mayUpload}><SelectTrigger id="evidence-request"><SelectValue placeholder="Choose a request" /></SelectTrigger><SelectContent><SelectItem value="none">General upload</SelectItem>{visibleRequests.map(r => <SelectItem key={r.id} value={r.id}>{r.title}</SelectItem>)}</SelectContent></Select>
+            {!validRequest && <p role="alert" className="text-sm text-destructive">Request unavailable. Choose General upload or an active request.</p>}
           </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setUploadOpen(false)}>Cancel</Button>
-            <Button onClick={() => uploadMut.mutate()} disabled={!selectedFiles?.length || uploadMut.isPending}>
-              {uploadMut.isPending ? "Uploading…" : "Upload"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        </CardContent></Card>
+      <Card className="workspace-panel"><CardHeader><CardTitle className="text-base">2. Add your files</CardTitle><CardDescription>Up to 10 files, 20 MB each. PDF, JPG, PNG, WebP, CSV, Excel and Word.</CardDescription></CardHeader>
+        <CardContent className="space-y-4">
+          <div className="rounded-xl border border-dashed p-4"><Label htmlFor="evidence-files">Select documents</Label><Input id="evidence-files" ref={input} type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.webp,.csv,.xls,.xlsx,.doc,.docx" disabled={busy || reconcile || !mayUpload} onChange={e => chooseFiles(e.target.files)} className="mt-2" />
+            <input ref={camera} type="file" accept="image/jpeg,image/png,image/webp" capture="environment" className="sr-only" aria-label="Take receipt photo" disabled={busy || reconcile || !mayUpload} onChange={e => { setCategory("receipt"); chooseFiles(e.target.files); }} />
+            <Button type="button" variant="outline" className="mt-3 min-h-11 gap-2" disabled={busy || reconcile || !mayUpload} onClick={() => camera.current?.click()}><Camera className="h-4 w-4" /> Take a receipt photo</Button>
+          </div>
+          {files.length > 0 && <div className="space-y-2 text-sm">{files.map((file, i) => <div key={i} className="break-all rounded border p-2">{file.name}</div>)}</div>}
+          {outcomes.length > 0 && <div role="status" className="space-y-2 text-sm">{outcomes.map((outcome,i) => <div key={i} className="rounded border p-2"><div className="break-all">{outcome.name}</div><Badge variant={outcome.status === "check" ? "destructive" : "secondary"}>{outcome.status}</Badge>{outcome.detail && <p className="text-xs text-muted-foreground">{outcome.detail}</p>}</div>)}</div>}
+          {reconcile && <p role="alert" className="text-sm text-destructive">An upload was not confirmed. Check the received list and contact your practice before resending. Refresh the workspace only after reconciliation.</p>}
+          <Button className="min-h-11 w-full gap-2" disabled={busy || reconcile || !mayUpload || !validRequest || files.length === 0} onClick={() => void upload()}><Upload className="h-4 w-4" />{busy ? "Sending documents…" : `Send ${files.length || ""} documents`}</Button>
+          <p className="text-xs text-muted-foreground">Your files are evidence, not accounting entries. Requests are not automatically marked complete.</p>
+        </CardContent></Card>
     </div>
-  );
+    <Card className="workspace-panel"><CardHeader><CardTitle className="text-base">Outstanding requests</CardTitle><CardDescription>What your accountant still needs. Up to 100 visible requests.</CardDescription></CardHeader><CardContent className="space-y-2">
+      {requests.isError ? <div role="alert">Requests unavailable. <Button variant="outline" onClick={() => void requests.refetch()}>Retry</Button></div> : requests.isPending ? <p>Loading requests…</p> : !visibleRequests.length ? <p className="text-sm text-muted-foreground">No pending requests visible.</p> : visibleRequests.map(r => <div key={r.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3"><div className="min-w-0"><p className="font-medium text-sm">{r.title}</p><p className="text-xs text-muted-foreground">{r.due_date ? `Due ${r.due_date}` : "No recorded deadline"}{r.description ? ` · ${r.description}` : ""}</p></div><Button variant="outline" disabled={!mayUpload || busy || reconcile} onClick={() => { setRequestId(r.id); document.getElementById("evidence-files")?.focus(); }}>Attach evidence</Button></div>)}
+    </CardContent></Card>
+    <Card className="workspace-panel"><CardHeader><CardTitle className="text-base">Recent documents</CardTitle><CardDescription>Latest 200 accessible records, including their recorded review status.</CardDescription></CardHeader><CardContent className="space-y-3"><Input aria-label="Search recent documents" placeholder="Search filenames" value={search} onChange={e => setSearch(e.target.value)} />
+      {documents.isError ? <div role="alert">Document history unavailable. <Button variant="outline" onClick={() => void documents.refetch()}>Retry</Button></div> : documents.isPending ? <p>Loading documents…</p> : rows.length === 0 ? <div className="py-6 text-center text-sm text-muted-foreground"><FolderOpen className="mx-auto mb-2 h-6 w-6" />No matching documents visible.</div> :
+        rows.map(doc => <div key={doc.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3"><div className="flex min-w-0 flex-1 items-center gap-2"><FileText className="h-4 w-4 shrink-0 text-primary" /><div className="min-w-0"><p className="break-all text-sm font-medium">{doc.filename}</p><p className="text-xs text-muted-foreground">{evidenceCategory(doc.folder_path.startsWith("/portal/") ? doc.folder_path.split("/").pop() : doc.document_type).label} · {doc.created_at.slice(0,10)} · {(doc.size_bytes / 1024).toFixed(0)} KB</p></div></div><Badge variant="secondary">{doc.status.replace(/_/g, " ")}</Badge><Button variant="ghost" size="icon" aria-label={`Download ${doc.filename}`} onClick={() => void download(doc)}><Download className="h-4 w-4" /></Button></div>)}
+    </CardContent></Card>
+  </div>;
 }
