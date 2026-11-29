@@ -10,7 +10,7 @@ export function isEditableReviewStatus(status:string|null|undefined){
 }
 export function requireReviewScope(scope:ReviewScope,period:{id:string;tenant_id:string;client_id:string;period_start:string;period_end:string;status:string},control:{status:string}|null){
   if(period.id!==scope.periodId||period.tenant_id!==scope.tenantId||period.client_id!==scope.clientId||period.period_start!==scope.start||period.period_end!==scope.end||!validAccountingDate(scope.start)||!validAccountingDate(scope.end)||scope.start>scope.end)throw new Error("The accounting period changed. Reopen the current workspace.");
-  if(!["draft","in_progress"].includes(period.status)||!control||!isEditableReviewStatus(control.status))throw new Error("Save the accounting compliance controls and use the controlled review/reopen workflow before changing this period.");
+  if(!["open","in_progress"].includes(period.status)||!control||!isEditableReviewStatus(control.status))throw new Error("Save the accounting compliance controls and use the controlled review/reopen workflow before changing this period.");
 }
 export function reviewNote(value:string){
   const note=value.trim();
