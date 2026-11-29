@@ -96,16 +96,16 @@ export default function ReceiptReviewQueue() {
     },
   });
 
-  const receipt = (receiptsQ.data ?? []).find(row => row.document_id === documentFilter);
+  const receipt = (canView&&receiptsQ.isSuccess&&!receiptsQ.isError?receiptsQ.data:[]).find(row => row.document_id === documentFilter);
   const docMap = useMemo(() =>
-    new Map((documentsQ.data ?? []).map(doc => [doc.id, doc])),
-    [documentsQ.data]);
+    new Map((documentsQ.isSuccess&&!documentsQ.isError?documentsQ.data:[]).map(doc => [doc.id, doc])),
+    [documentsQ.data,documentsQ.isSuccess,documentsQ.isError]);
   const postedMap = useMemo(() =>
-    new Map((reviewsQ.data ?? []).map(review => [review.document_id, review])),
-    [reviewsQ.data]);
+    new Map((reviewsQ.isSuccess&&!reviewsQ.isError?reviewsQ.data:[]).map(review => [review.document_id, review])),
+    [reviewsQ.data,reviewsQ.isSuccess,reviewsQ.isError]);
   const selectedDoc = docMap.get(documentFilter);
   const posted = postedMap.get(documentFilter);
-  const accounts = accountsQ.data ?? [];
+  const accounts = accountsQ.isSuccess&&!accountsQ.isError?accountsQ.data:[];
   const preview = (() => {
     if (!receipt || !expenseId || !bankId) return null;
     try {
@@ -114,13 +114,14 @@ export default function ReceiptReviewQueue() {
       return { data: null, error: (error as Error).message };
     }
   })();
-  const displayRows = (receiptsQ.data ?? []).filter(row =>
+  const displayRows = (canView&&receiptsQ.isSuccess&&!receiptsQ.isError?receiptsQ.data:[]).filter(row =>
     (row.supplier_name || "").toLowerCase().includes(search.trim().toLowerCase()) ||
     (docMap.get(row.document_id)?.filename || "").toLowerCase().includes(search.trim().toLowerCase()));
   const selectedClientMismatch = receipt && clientFilter && receipt.client_id !== clientFilter;
   const hasError = receiptsQ.isError || reviewsQ.isError || documentsQ.isError || accountsQ.isError;
   const isLoading = receiptsQ.isLoading || reviewsQ.isLoading || accountsQ.isLoading || documentsQ.isLoading;
   const reviewScope=JSON.stringify([tenantId,user?.id,clientFilter,documentFilter,receipt,selectedDoc,posted,accounts,canApprove]);
+  const [confirmedScope,setConfirmedScope]=useState("");
   const currentScope=useRef(reviewScope);currentScope.current=reviewScope;
   useEffect(()=>{setExpenseId("");setBankId("");setNote("");setChecked(false);},[reviewScope]);
   useEffect(()=>()=>{currentScope.current="";},[]);
@@ -159,7 +160,7 @@ export default function ReceiptReviewQueue() {
       if (receipt.tenant_id !== tenantId || selectedDoc.tenant_id !== tenantId ||
           selectedDoc.client_id !== receipt.client_id || selectedDoc.document_type !== "receipt")
         throw new Error("Receipt source does not match this authorised practice and client");
-      if (!reviewNoteIsValid(note) || !checked)
+      if (!reviewNoteIsValid(note) || !checked || confirmedScope!==reviewScope)
         throw new Error("Enter a review note and confirm you checked the source and VAT treatment");
       const identity=await supabase.auth.getUser();
       if(identity.error||identity.data.user?.id!==user.id||currentScope.current!==reviewScope)throw new Error("Review scope changed; reconfirm the current source.");
@@ -197,7 +198,7 @@ export default function ReceiptReviewQueue() {
         Ledger and OCR viewing permissions are required for this review queue.
       </div>}
       {hasError && <div role="alert" className="rounded-xl border border-destructive/50 p-4 text-sm text-destructive">
-        Some authorised review records could not be loaded. Totals and status are incomplete; retry before posting.
+        Some authorised review records could not be loaded. Totals and status are incomplete; retry before posting. {documentFilter&&<Button variant="outline" className="ml-2" onClick={()=>setSearchParams(clientFilter?{client:clientFilter}:{})}>Clear selected document</Button>}
       </div>}
       {canView && (
         <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.12fr)]">
@@ -280,7 +281,7 @@ export default function ReceiptReviewQueue() {
                     <>
                       <div className="space-y-2">
                         <Label>Expense ledger account</Label>
-                        <Select value={expenseId} onValueChange={setExpenseId}>
+                        <Select value={expenseId} onValueChange={value=>{setExpenseId(value);setChecked(false);}}>
                           <SelectTrigger aria-label="Expense account"><SelectValue placeholder="Choose an expense account" /></SelectTrigger>
                           <SelectContent>
                             {accounts.filter(a => a.account_type === "expense" && a.is_active).map(a =>
@@ -290,7 +291,7 @@ export default function ReceiptReviewQueue() {
                       </div>
                       <div className="space-y-2">
                         <Label>Bank or cash account used for payment</Label>
-                        <Select value={bankId} onValueChange={setBankId}>
+                        <Select value={bankId} onValueChange={value=>{setBankId(value);setChecked(false);}}>
                           <SelectTrigger aria-label="Bank or cash account"><SelectValue placeholder="Choose a bank/cash account" /></SelectTrigger>
                           <SelectContent>
                             {accounts.filter(a => a.code.startsWith("10") && a.is_active).map(a =>
@@ -312,18 +313,18 @@ export default function ReceiptReviewQueue() {
                       )}
                       <div className="space-y-2">
                         <Label htmlFor="receipt-review-note">Review evidence and decision (12–1000 characters)</Label>
-                        <Textarea id="receipt-review-note" rows={3} value={note} onChange={event => setNote(event.target.value)}
+                        <Textarea id="receipt-review-note" rows={3} value={note} onChange={event => {setNote(event.target.value);setChecked(false);}}
                           placeholder="I checked the receipt, business purpose, payment evidence and input VAT treatment…" />
                       </div>
                       <label className="flex items-start gap-3 text-sm leading-5">
-                        <input type="checkbox" checked={checked} onChange={event => setChecked(event.target.checked)}
+                        <input type="checkbox" checked={checked&&confirmedScope===reviewScope} onChange={event => {setChecked(event.target.checked);setConfirmedScope(event.target.checked?reviewScope:"");}}
                           className="mt-1 h-4 w-4 shrink-0" />
                         <span>I independently checked the source and approve this accounting treatment. I understand posting creates a journal.</span>
                       </label>
                       {!canApprove && <p className="text-xs text-muted-foreground">
                         Posting requires documents.view, ledger.edit and ocr.approve. Viewing a draft does not grant posting rights.
                       </p>}
-                      <Button className="w-full" disabled={!canApprove || !checked || !reviewNoteIsValid(note) ||
+                      <Button className="w-full" disabled={!canApprove || !checked || confirmedScope!==reviewScope || !reviewNoteIsValid(note) ||
                           !preview?.data || post.isPending || hasError || isLoading || !selectedDoc || !receipt}
                         onClick={() => post.mutate()}>
                         <ShieldCheck className="mr-2 h-4 w-4" /> {post.isPending ? "Posting reviewed receipt…" : "Approve and post journal"}
