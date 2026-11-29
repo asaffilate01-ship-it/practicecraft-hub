@@ -56,6 +56,18 @@ jobs:
         with:
           # Pin a verified stable CLI to avoid rate-limited 'latest' release lookups.
           version: 2.122.0
+      - name: Materialise accounting review candidate for isolated tests
+        if: ${{ hashFiles('supabase/migration-candidates/accounts_review_gates.sql') != '' }}
+        shell: bash
+        run: |
+          supabase migration new --help
+          supabase migration new taxlounge_accounts_review_gates
+          migration=$(find supabase/migrations -maxdepth 1 -name '*_taxlounge_accounts_review_gates.sql' -print)
+          test "$(printf '%s\n' "$migration" | wc -l)" -eq 1
+          test -f "$migration"
+          cp supabase/migration-candidates/accounts_review_gates.sql "$migration"
+          cp supabase/migration-candidates/accounts_review_gates_test.sql supabase/tests/accounts_review_gates.sql
+          echo "Generated migration path: $migration"
       - name: Validate local migration chain
         run: supabase start && supabase db reset --local
       - name: Payroll review database tests
