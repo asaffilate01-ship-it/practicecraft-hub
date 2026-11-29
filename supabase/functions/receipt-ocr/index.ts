@@ -39,6 +39,7 @@ Deno.serve(async (req) => {
     const formData = await req.formData();
     const file = formData.get("file") as File;
     const clientId = formData.get("client_id") as string;
+    if (formData.get("provider_consent") !== "openai_receipt_v1" || formData.getAll("provider_consent").length !== 1) throw new AccessError("Confirm authorised receipt processing before extraction.",400);
 
     if (!file || !clientId || formData.getAll("file").length!==1 || formData.getAll("client_id").length!==1) throw new AccessError("One file and one client ID are required.",400);
 
@@ -101,14 +102,14 @@ Deno.serve(async (req) => {
       .single();
     if (docErr || !doc) throw new AccessError("Receipt metadata save was not confirmed; reconcile the source before retrying.",503);
 
-    const { error: fingerprintErr } = await supabase.from("document_fingerprints").insert({
+    const { data: fingerprint, error: fingerprintErr } = await supabase.from("document_fingerprints").insert({
       tenant_id: actor.tenantId,
       client_id: clientId,
       document_id: doc.id,
       sha256,
       size_bytes: file.size,
-    });
-    if (fingerprintErr) throw new AccessError("Receipt fingerprint save was not confirmed; retain the source and reconcile before retrying.",503);
+    }).select("id").single();
+    if (fingerprintErr || !fingerprint) throw new AccessError("Receipt fingerprint save was not confirmed; retain the source and reconcile before retrying.",503);
 
     const confidence = extraction.confidence === "high" ? 95 : extraction.confidence === "medium" ? 75 : 45;
     const totalGrossPence = extraction.total_pence;
@@ -123,7 +124,7 @@ Deno.serve(async (req) => {
         supplier_name: extraction.supplier_name || null,
         invoice_number: extraction.invoice_number || null,
         receipt_date: extraction.receipt_date || null,
-        currency: extraction.currency || "GBP",
+        currency: extraction.currency,
         total_gross_pence: totalGrossPence,
         total_vat_pence: totalVatPence,
         total_net_pence: totalNetPence,
@@ -147,6 +148,7 @@ Deno.serve(async (req) => {
       document_id: doc.id,
       extraction_id: savedExtraction.id,
       extraction,
+      provenance: {provider:provenance.provider,model:provenance.model,schema:provenance.schema,advisory_only:true},
       suggested_account: null,
     }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
