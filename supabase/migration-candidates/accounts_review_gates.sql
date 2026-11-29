@@ -130,14 +130,18 @@ RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $$
 DECLARE state text;
 BEGIN
  IF current_user IN ('postgres','service_role','supabase_admin') THEN RETURN CASE WHEN TG_OP='DELETE' THEN OLD ELSE NEW END; END IF;
+ IF TG_OP='INSERT' THEN
+   IF NOT coalesce(taxlounge_review_private.allowed(NEW.tenant_id,'prepare'),false) OR NEW.status NOT IN ('open','in_progress') OR NEW.period_start>NEW.period_end OR NOT EXISTS(SELECT 1 FROM public.clients c WHERE c.id=NEW.client_id AND c.tenant_id=NEW.tenant_id) THEN RAISE EXCEPTION 'Authorised open accounting period required' USING ERRCODE='42501'; END IF;
+   RETURN NEW;
+ END IF;
  IF NOT coalesce(taxlounge_review_private.allowed(OLD.tenant_id,'prepare'),false) THEN RAISE EXCEPTION 'Accounts preparation permission required' USING ERRCODE='42501'; END IF;
  SELECT status INTO state FROM public.accounts_compliance_profiles WHERE tenant_id=OLD.tenant_id AND period_id=OLD.id;
- IF TG_OP='DELETE' OR NEW.tenant_id IS DISTINCT FROM OLD.tenant_id OR NEW.client_id IS DISTINCT FROM OLD.client_id OR NEW.id IS DISTINCT FROM OLD.id OR (NEW.status IS DISTINCT FROM OLD.status AND (NEW.status NOT IN ('open','in_progress') OR OLD.status NOT IN ('open','in_progress'))) OR state IN ('prepared','locked') THEN RAISE EXCEPTION 'Use controlled accounting period lifecycle' USING ERRCODE='42501'; END IF;
+ IF TG_OP='DELETE' OR NEW.tenant_id IS DISTINCT FROM OLD.tenant_id OR NEW.client_id IS DISTINCT FROM OLD.client_id OR NEW.id IS DISTINCT FROM OLD.id OR (NEW.status IS DISTINCT FROM OLD.status AND (NEW.status NOT IN ('open','in_progress') OR OLD.status NOT IN ('open','in_progress'))) OR NEW.period_start>NEW.period_end OR state IN ('prepared','locked') THEN RAISE EXCEPTION 'Use controlled accounting period lifecycle' USING ERRCODE='42501'; END IF;
  RETURN NEW;
 END;
 $$;
 REVOKE ALL ON FUNCTION taxlounge_review_private.guard_period() FROM PUBLIC,anon,authenticated;
-CREATE TRIGGER taxlounge_review_period_guard BEFORE UPDATE OR DELETE ON public.accounts_periods FOR EACH ROW EXECUTE FUNCTION taxlounge_review_private.guard_period();
+CREATE TRIGGER taxlounge_review_period_guard BEFORE INSERT OR UPDATE OR DELETE ON public.accounts_periods FOR EACH ROW EXECUTE FUNCTION taxlounge_review_private.guard_period();
 
 -- Readiness uses signed presentation and independent balance columns.
 CREATE FUNCTION taxlounge_review_private.preparation_checks(p_period_id uuid)
@@ -167,6 +171,7 @@ BEGIN
  coalesce(sum(CASE WHEN account_type IN ('asset','liability') THEN debit_pence::numeric+adjustment_debit_pence-credit_pence-adjustment_credit_pence ELSE 0 END),0),
  coalesce(sum(CASE WHEN account_type IN ('equity','income','expense') THEN credit_pence::numeric+adjustment_credit_pence-debit_pence-adjustment_debit_pence ELSE 0 END),0)
  INTO entry_count,invalid_count,duplicate_count,bd,bc,ad,ac,pd,pc,na,ep FROM public.trial_balance_entries WHERE period_id=p.id AND tenant_id=tenant;
+ IF EXISTS(SELECT 1 FROM public.trial_balance_entries t WHERE t.period_id=p.id AND t.tenant_id<>tenant) OR EXISTS(SELECT 1 FROM public.tax_computations t WHERE t.period_id=p.id AND t.tenant_id<>tenant) THEN blockers:=blockers||jsonb_build_array('Accounting source lineage is inconsistent.'); END IF;
  IF entry_count=0 OR invalid_count>0 OR duplicate_count>0 OR bd+bc+ad+ac+pd+pc>9007199254740991 THEN blockers:=blockers||jsonb_build_array('Valid unique whole-pence trial balance required.'); END IF;
  IF bd<>bc OR ad<>ac OR (coalesce(f.comparatives_required,true) AND pd<>pc) OR na<>ep THEN blockers:=blockers||jsonb_build_array('Reconcile base, adjustment and required comparative balances independently.'); END IF;
  SELECT coalesce(array_agg(k),ARRAY[]::text[]) INTO missing_checks
@@ -204,16 +209,16 @@ REVOKE ALL ON FUNCTION taxlounge_review_private.snapshot(uuid,uuid) FROM PUBLIC,
 
 CREATE FUNCTION taxlounge_review_private.mark_prepared(p_period_id uuid)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
-DECLARE tenant uuid:=public.get_user_tenant_id(auth.uid()); checks jsonb; snap jsonb;
+DECLARE tenant uuid:=public.get_user_tenant_id(auth.uid()); checks jsonb; snap jsonb; prepared_time timestamptz:=clock_timestamp();
 BEGIN
  PERFORM taxlounge_review_private.editable_period(tenant,p_period_id,NULL,true);
  checks:=taxlounge_review_private.preparation_checks(p_period_id);
  IF NOT coalesce((checks->>'ready')::boolean,false) THEN RAISE EXCEPTION 'Accounts preparation is blocked: %',checks->'blockers'; END IF;
  snap:=taxlounge_review_private.snapshot(p_period_id,tenant);
  IF snap IS NULL THEN RAISE EXCEPTION 'Preparation snapshot unavailable'; END IF;
- UPDATE public.accounts_compliance_profiles SET status='prepared',prepared_by_user_id=auth.uid(),prepared_at=now(),reviewed_by_user_id=NULL,reviewed_at=NULL,review_statement=NULL,locked_snapshot=NULL,updated_at=now() WHERE tenant_id=tenant AND period_id=p_period_id;
+ UPDATE public.accounts_compliance_profiles SET status='prepared',prepared_by_user_id=auth.uid(),prepared_at=prepared_time,reviewed_by_user_id=NULL,reviewed_at=NULL,review_statement=NULL,locked_snapshot=NULL,updated_at=now() WHERE tenant_id=tenant AND period_id=p_period_id;
  UPDATE public.accounts_periods SET status='review',updated_at=now() WHERE tenant_id=tenant AND id=p_period_id;
- INSERT INTO public.accounts_compliance_events(tenant_id,period_id,event_type,actor_user_id,snapshot) VALUES(tenant,p_period_id,'prepared',auth.uid(),jsonb_build_object('source',snap,'checks',checks,'version',2));
+ INSERT INTO public.accounts_compliance_events(tenant_id,period_id,event_type,actor_user_id,snapshot,created_at) VALUES(tenant,p_period_id,'prepared',auth.uid(),jsonb_build_object('source',snap,'checks',checks,'version',2),prepared_time);
  RETURN checks;
 END;
 $$;
@@ -232,12 +237,12 @@ BEGIN
  IF NOT FOUND OR p.status<>'review' THEN RAISE EXCEPTION 'Prepared accounting period unavailable' USING ERRCODE='42501'; END IF;
  SELECT * INTO f FROM public.accounts_compliance_profiles WHERE tenant_id=tenant AND period_id=p_period_id FOR UPDATE;
  IF NOT FOUND OR f.status<>'prepared' OR f.prepared_by_user_id IS NULL OR f.prepared_by_user_id=auth.uid() THEN RAISE EXCEPTION 'A different reviewer must review a prepared period'; END IF;
- SELECT e.snapshot INTO prepared FROM public.accounts_compliance_events e WHERE e.tenant_id=tenant AND e.period_id=p_period_id AND e.event_type='prepared' AND e.actor_user_id=f.prepared_by_user_id ORDER BY e.created_at DESC,e.id DESC LIMIT 1;
+ SELECT e.snapshot INTO prepared FROM public.accounts_compliance_events e WHERE e.tenant_id=tenant AND e.period_id=p_period_id AND e.event_type='prepared' AND e.actor_user_id=f.prepared_by_user_id AND e.created_at=f.prepared_at ORDER BY e.created_at DESC,e.id DESC LIMIT 1;
  snap:=taxlounge_review_private.snapshot(p_period_id,tenant);
  IF snap IS NULL OR prepared->'version' IS DISTINCT FROM '2'::jsonb OR prepared->'source' IS DISTINCT FROM snap THEN RAISE EXCEPTION 'Prepared source changed or uses legacy review evidence. Reopen and prepare again'; END IF;
  checks:=taxlounge_review_private.preparation_checks(p_period_id);
  IF NOT coalesce((checks->>'ready')::boolean,false) THEN RAISE EXCEPTION 'Accounts approval is blocked: %',checks->'blockers'; END IF;
- UPDATE public.accounts_compliance_profiles SET status='locked',reviewed_by_user_id=auth.uid(),reviewed_at=now(),review_statement=btrim(p_review_statement),locked_snapshot=jsonb_build_object('version',2,'source',snap,'checks',checks),reopened_by_user_id=NULL,reopened_at=NULL,reopen_reason=NULL,updated_at=now() WHERE tenant_id=tenant AND period_id=p_period_id;
+ UPDATE public.accounts_compliance_profiles SET status='locked',reviewed_by_user_id=auth.uid(),reviewed_at=now(),review_statement=btrim(p_review_statement),locked_snapshot=snap||jsonb_build_object('version',2,'source',snap,'checks',checks),reopened_by_user_id=NULL,reopened_at=NULL,reopen_reason=NULL,updated_at=now() WHERE tenant_id=tenant AND period_id=p_period_id;
  INSERT INTO public.accounts_compliance_events(tenant_id,period_id,event_type,actor_user_id,reason,snapshot) VALUES(tenant,p_period_id,'locked',auth.uid(),btrim(p_review_statement),jsonb_build_object('version',2,'source',snap,'checks',checks));
  RETURN jsonb_build_object('locked',true,'reviewed_at',now(),'checks',checks);
 END;
