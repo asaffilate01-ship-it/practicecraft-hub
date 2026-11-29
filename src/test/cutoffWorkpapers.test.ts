@@ -11,7 +11,7 @@ describe("Year-end cut-off workpapers",()=>{
     expect(cutoffAmount("deferred_income",101,"2026-03-31","2026-04-01",scope)).toBe(51);
   });
   it("rejects unsupported dates, out-of-period coverage and invalid amounts",()=>{
-    for(const args of [[120000,"2025-03-31","2026-04-30"],[120000,"2026-04-01","2026-04-30"],[120000,"2026-03-02","2026-03-31"],[1.5,"2026-03-02","2026-04-30"],[1,"2026-03-02","2026-04-01"]] as const)expect(()=>cutoffAmount("prepayment",...args,scope)).toThrow();
+    for(const args of [[120000,"2025-03-31","2026-04-30"],[120000,"2026-04-01","2026-04-30"],[120000,"2026-03-02","2026-03-31"],[1.5,"2026-03-02","2026-04-30"],[1,"2026-03-02","2026-04-01"]] as const)expect(()=>cutoffAmount("prepayment",args[0],args[1],args[2],scope)).toThrow();
     expect(()=>cutoffAmount("expense_accrual",100,"2026-03-02","",scope)).toThrow();
   });
   it("adds balanced prepayment entries and retains the original evidence",()=>{
