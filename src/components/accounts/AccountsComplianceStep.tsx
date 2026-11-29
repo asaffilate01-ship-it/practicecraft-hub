@@ -29,6 +29,8 @@ type Props = {
   entries: TBEntry[];
   value: AccountsComplianceProfile;
   canReview: boolean;
+  canPrepare: boolean;
+  onPrepare: () => Promise<void>;
   currentUserId: string;
   onChanged: () => Promise<void> | void;
 };
@@ -50,6 +52,8 @@ export function AccountsComplianceStep({
   entries,
   value,
   canReview,
+  canPrepare,
+  onPrepare,
   currentUserId,
   onChanged,
 }: Props) {
@@ -67,6 +71,7 @@ export function AccountsComplianceStep({
   );
   const passedCount = checks.filter((check) => check.passed).length;
   const isLocked = form.status === "locked";
+  const canEdit = canPrepare && !isLocked && form.status !== "prepared";
   const isPreparer = form.prepared_by_user_id === currentUserId;
 
   const { data: events = [] } = useQuery({
@@ -91,8 +96,8 @@ export function AccountsComplianceStep({
     await onChanged();
   };
 
-  const save = async () => {
-    if (isLocked) return;
+  const save = async (): Promise<boolean> => {
+    if (!canEdit) return false;
     setBusy(true);
     try {
       const payload = {
@@ -110,40 +115,33 @@ export function AccountsComplianceStep({
       };
 
       const result = form.id
-        ? await supabase.from("accounts_compliance_profiles").update(payload).eq("id", form.id).select().single()
+        ? await supabase.from("accounts_compliance_profiles").update(payload).eq("id", form.id).eq("tenant_id", form.tenant_id).eq("period_id", periodId).select().single()
         : await supabase.from("accounts_compliance_profiles").insert(payload).select().single();
       if (result.error) throw result.error;
       const standardLabel = form.framework === "frs105" ? "FRS 105" : "FRS 102 Section 1A";
       const { error: periodError } = await supabase
         .from("accounts_periods")
         .update({ accounts_standard: standardLabel })
-        .eq("id", periodId);
+        .eq("id", periodId).eq("tenant_id", form.tenant_id).select("id").single();
       if (periodError) throw periodError;
       toast.success("Accounts compliance controls saved");
       await refresh();
+      return true;
     } catch (error) {
       toast.error(errorMessage(error));
+      return false;
     } finally {
       setBusy(false);
     }
   };
 
   const markPrepared = async () => {
-    setBusy(true);
-    try {
-      await save();
-      const { error } = await supabase.rpc("mark_accounts_prepared", { p_period_id: periodId });
-      if (error) throw error;
-      toast.success("Accounts marked prepared and sent to review");
-      await refresh();
-    } catch (error) {
-      toast.error(errorMessage(error));
-    } finally {
-      setBusy(false);
-    }
+    if (!canEdit || busy) return;
+    if (await save()) await onPrepare();
   };
 
   const approve = async () => {
+    if (!canReview || isPreparer || form.status !== "prepared" || !reviewStatement.trim() || busy) return;
     setBusy(true);
     try {
       const { error } = await supabase.rpc("approve_accounts_period", {
@@ -162,6 +160,7 @@ export function AccountsComplianceStep({
   };
 
   const reopen = async () => {
+    if (!canReview || !isLocked || !reopenReason.trim() || busy) return;
     setBusy(true);
     try {
       const { error } = await supabase.rpc("reopen_accounts_period", {
@@ -218,7 +217,7 @@ export function AccountsComplianceStep({
               <div className="grid gap-4 md:grid-cols-2">
                 <div className="space-y-2">
                   <Label>Accounting framework</Label>
-                  <Select value={form.framework} onValueChange={(next) => changeFramework(next as AccountsFramework)} disabled={isLocked}>
+                  <Select value={form.framework} onValueChange={(next) => changeFramework(next as AccountsFramework)} disabled={!canEdit || busy}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent>
                       {FRAMEWORK_OPTIONS.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}
@@ -228,7 +227,7 @@ export function AccountsComplianceStep({
                 </div>
                 <div className="space-y-2">
                   <Label>Presentation rounding</Label>
-                  <Select value={form.rounding_basis} onValueChange={(next) => setForm((current) => ({ ...current, rounding_basis: next as AccountsRoundingBasis }))} disabled={isLocked}>
+                  <Select value={form.rounding_basis} onValueChange={(next) => setForm((current) => ({ ...current, rounding_basis: next as AccountsRoundingBasis }))} disabled={!canEdit || busy}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value="pounds">Whole pounds</SelectItem>
@@ -242,7 +241,7 @@ export function AccountsComplianceStep({
                 <Checkbox
                   checked={form.framework_eligibility_confirmed}
                   onCheckedChange={(checked) => setForm((current) => ({ ...current, framework_eligibility_confirmed: Boolean(checked) }))}
-                  disabled={isLocked}
+                  disabled={!canEdit || busy}
                 />
                 <span>
                   <span className="block text-sm font-medium">Eligibility checked for this reporting period</span>
@@ -252,11 +251,11 @@ export function AccountsComplianceStep({
 
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className="flex items-center gap-3 rounded-lg border p-3">
-                  <Checkbox checked={form.comparatives_required} onCheckedChange={(checked) => setForm((current) => ({ ...current, comparatives_required: Boolean(checked), comparatives_complete: checked ? current.comparatives_complete : false }))} disabled={isLocked} />
+                  <Checkbox checked={form.comparatives_required} onCheckedChange={(checked) => setForm((current) => ({ ...current, comparatives_required: Boolean(checked), comparatives_complete: checked ? current.comparatives_complete : false }))} disabled={!canEdit || busy} />
                   <span className="text-sm font-medium">Comparatives required</span>
                 </label>
                 <label className="flex items-center gap-3 rounded-lg border p-3">
-                  <Checkbox checked={form.comparatives_complete} onCheckedChange={(checked) => setForm((current) => ({ ...current, comparatives_complete: Boolean(checked) }))} disabled={isLocked || !form.comparatives_required} />
+                  <Checkbox checked={form.comparatives_complete} onCheckedChange={(checked) => setForm((current) => ({ ...current, comparatives_complete: Boolean(checked) }))} disabled={!canEdit || busy || !form.comparatives_required} />
                   <span className="text-sm font-medium">Comparatives reconciled</span>
                 </label>
               </div>
@@ -277,7 +276,7 @@ export function AccountsComplianceStep({
                     value={form.policy_data[field.key] ?? ""}
                     onChange={(event) => setForm((current) => ({ ...current, policy_data: { ...current.policy_data, [field.key]: event.target.value } }))}
                     placeholder={field.hint}
-                    disabled={isLocked}
+                    disabled={!canEdit || busy}
                     rows={3}
                   />
                 </div>
@@ -296,7 +295,7 @@ export function AccountsComplianceStep({
                   <Checkbox
                     checked={form.disclosure_checks[field.key] ?? false}
                     onCheckedChange={(checked) => setForm((current) => ({ ...current, disclosure_checks: { ...current.disclosure_checks, [field.key]: Boolean(checked) } }))}
-                    disabled={isLocked}
+                    disabled={!canEdit || busy}
                   />
                   <span className="text-sm font-medium leading-5">{field.label}</span>
                 </label>
@@ -323,7 +322,7 @@ export function AccountsComplianceStep({
                 ))}
               </div>
 
-              {!isLocked && (
+              {canEdit && (
                 <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-1">
                   <Button variant="outline" onClick={save} disabled={busy}><Save className="mr-2 h-4 w-4" /> Save controls</Button>
                   <Button onClick={markPrepared} disabled={busy || checks.some((check) => !check.passed)}><FileCheck2 className="mr-2 h-4 w-4" /> Mark prepared</Button>

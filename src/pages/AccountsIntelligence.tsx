@@ -3,6 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
+import { usePermissions } from "@/hooks/usePermissions";
+import { confirmationQuestion, validatedConfirmation, isDocumentedConfirmation } from "@/lib/accountsConfirmations";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -50,6 +52,10 @@ const statusBadge = (status: string) => {
 
 export default function AccountsIntelligence() {
   const { user } = useAuth();
+  const { tenantId, userKind, can, loading: permissionsLoading } = usePermissions();
+  const mayView = !!user && !!tenantId && userKind === "staff" && !permissionsLoading && can("accounts", "view");
+  const mayPrepare = mayView && can("accounts", "prepare");
+  const [confirmationDrafts, setConfirmationDrafts] = useState<Record<string, { status: string; notes: string }>>({});
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [params, setParams] = useSearchParams();
@@ -74,31 +80,33 @@ export default function AccountsIntelligence() {
   });
 
   const { data: clients = [] } = useQuery({
-    queryKey: ["accounts-intelligence-clients", profile?.tenant_id],
+    queryKey: ["accounts-intelligence-clients", profile?.tenant_id, user?.id],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("clients")
         .select("id, legal_name, entity_type")
+        .eq("tenant_id", tenantId!)
         .eq("status", "active")
         .order("legal_name");
       if (error) throw error;
       return data;
     },
-    enabled: !!profile?.tenant_id,
+    enabled: mayView && profile?.tenant_id === tenantId,
   });
 
   const { data: periods = [] } = useQuery({
-    queryKey: ["accounts-intelligence-periods", clientId],
+    queryKey: ["accounts-intelligence-periods", clientId, tenantId, user?.id],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("accounts_periods")
         .select("id, client_id, period_start, period_end, accounts_standard, status")
+        .eq("tenant_id", tenantId!)
         .eq("client_id", clientId)
         .order("period_end", { ascending: false });
       if (error) throw error;
       return data;
     },
-    enabled: !!clientId,
+    enabled: mayView && !!clientId && clients.some(client => client.id === clientId),
   });
 
   useEffect(() => {
@@ -158,20 +166,24 @@ export default function AccountsIntelligence() {
     enabled: !!periodId,
   });
 
-  const { data: checks = [] } = useQuery({
-    queryKey: ["year-end-checks", periodId],
+  const { data: checks = [], isSuccess: checksReady, isError: checksError, isLoading: checksLoading, refetch: refetchChecks } = useQuery({
+    queryKey: ["year-end-checks", periodId, tenantId, clientId, user?.id],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("year_end_checks")
         .select("*")
+        .eq("tenant_id", tenantId!)
+        .eq("client_id", clientId)
         .eq("period_id", periodId)
         .order("category")
         .order("title");
       if (error) throw error;
       return data;
     },
-    enabled: !!periodId,
+    enabled: mayView && !!selectedPeriod && selectedPeriod.client_id === clientId,
   });
+
+  useEffect(() => setConfirmationDrafts({}), [tenantId, clientId, periodId, user?.id]);
 
   const { data: documents = [] } = useQuery({
     queryKey: ["accounts-intelligence-documents", clientId],
@@ -305,19 +317,26 @@ export default function AccountsIntelligence() {
   });
 
   const updateCheck = useMutation({
-    mutationFn: async ({ id, status }: { id: string; status: string }) => {
-      const isComplete = status === "complete";
-      const { error } = await supabase
-        .from("year_end_checks")
-        .update({
-          status,
-          completed_by_user_id: isComplete ? user?.id ?? null : null,
-          completed_at: isComplete ? new Date().toISOString() : null,
-        })
-        .eq("id", id);
-      if (error) throw error;
+    mutationFn: async ({ id, status, notes }: { id: string; status: string; notes: string }) => {
+      if (!mayPrepare || !selectedPeriod || !checksReady || checksError || !checks.some(check => check.id === id) || !user) throw new Error("An authorised accounting period is required");
+      const decision = validatedConfirmation(status, notes);
+      const identity = await supabase.auth.getUser();
+      if (identity.error || identity.data.user?.id !== user.id) throw new Error("Session changed");
+      const { data: control, error: controlError } = await supabase.from("accounts_compliance_profiles").select("status").eq("tenant_id", tenantId!).eq("period_id", periodId).maybeSingle();
+      if (controlError) throw controlError;
+      if (control?.status === "locked" || control?.status === "prepared") throw new Error("Reopen the accounting period through the controlled review workflow before changing confirmations");
+      const { data, error } = await supabase.from("year_end_checks").update({
+        ...decision, completed_by_user_id: status === "complete" || status === "not_applicable" ? user.id : null,
+        completed_at: status === "complete" || status === "not_applicable" ? new Date().toISOString() : null,
+      }).eq("id", id).eq("tenant_id", tenantId!).eq("client_id", clientId).eq("period_id", periodId).select("id").single();
+      if (error || !data) throw error ?? new Error("Confirmation save not verified");
     },
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["year-end-checks", periodId] }),
+    onSuccess: async (_, variables) => {
+      await queryClient.invalidateQueries({ queryKey: ["year-end-checks", periodId] });
+      await queryClient.invalidateQueries({ queryKey: ["accounts-wizard-evidence", clientId, periodId] });
+      setConfirmationDrafts(current => { const next = { ...current }; delete next[variables.id]; return next; });
+      toast.success("Accountant confirmation recorded");
+    },
     onError: (error: Error) => toast.error(error.message),
   });
 
@@ -326,7 +345,7 @@ export default function AccountsIntelligence() {
   const confirmedDocumentIds = new Set(matches.filter((match) => match.status === "confirmed").map((match) => match.document_id));
   const transactionsWithEvidence = new Set(matches.filter((match) => match.status === "confirmed").map((match) => match.bank_transaction_id)).size;
   const evidenceCoverage = transactions.length ? Math.round((transactionsWithEvidence / transactions.length) * 100) : 0;
-  const completedChecks = checks.filter((check) => ["complete", "not_applicable"].includes(check.status)).length;
+  const completedChecks = checks.filter(isDocumentedConfirmation).length;
   const checklistProgress = checks.length ? Math.round((completedChecks / checks.length) * 100) : 0;
   const unexplainedTransactions = transactions.filter((transaction) => !matches.some(
     (match) => match.bank_transaction_id === transaction.id && match.status === "confirmed",
@@ -511,16 +530,24 @@ export default function AccountsIntelligence() {
 
             <TabsContent value="year-end">
               <Card className="workspace-panel">
-                <CardHeader><CardTitle>Year-end control checklist</CardTitle><CardDescription>{selectedClient?.legal_name} · {selectedPeriod?.accounts_standard}. Complete or mark every control not applicable before final review.</CardDescription></CardHeader>
+                <CardHeader><CardTitle>Accounting team confirmations</CardTitle><CardDescription>{selectedClient?.legal_name} · {selectedPeriod?.accounts_standard}. Record the evidence, accountant judgement or outstanding client question before independent review.</CardDescription></CardHeader>
                 <CardContent className="space-y-5">
-                  <div><div className="mb-2 flex justify-between text-sm"><span>Overall readiness</span><span className="font-semibold">{checklistProgress}%</span></div><Progress value={checklistProgress} /></div>
-                  {checks.length === 0 ? <div className="py-10 text-center text-sm text-muted-foreground">Run matching to initialise the year-end checklist.</div> : checks.map((check) => (
-                    <div key={check.id} className="flex flex-col gap-3 rounded-lg border p-4 sm:flex-row sm:items-center sm:justify-between">
-                      <div className="flex items-start gap-3"><div className={`mt-0.5 rounded-full p-1 ${check.status === "complete" ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground"}`}>{check.status === "complete" ? <Check className="h-3.5 w-3.5" /> : <Scale className="h-3.5 w-3.5" />}</div><div><div className="font-medium">{check.title}</div><div className="text-xs text-muted-foreground">{check.category}</div></div></div>
-                      <Select value={check.status} onValueChange={(status) => updateCheck.mutate({ id: check.id, status })}><SelectTrigger className="w-full sm:w-44"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="not_started">Not started</SelectItem><SelectItem value="in_progress">In progress</SelectItem><SelectItem value="complete">Complete</SelectItem><SelectItem value="blocked">Blocked</SelectItem><SelectItem value="not_applicable">Not applicable</SelectItem></SelectContent></Select>
-                    </div>
-                  ))}
-                  {checks.length > 0 && checklistProgress === 100 && <div className="flex items-center gap-3 rounded-lg border border-primary/30 bg-primary/5 p-4 text-sm"><CheckCircle2 className="h-5 w-5 text-primary" /><span>All year-end controls have a completed or not-applicable decision. The period can progress to accounts review.</span></div>}
+                  {checksError ? <div role="alert">Controls unavailable. <Button variant="outline" onClick={() => void refetchChecks()}>Retry</Button></div> : checksLoading ? <p>Loading confirmation questions…</p> : <>
+                  <div><div className="mb-2 flex justify-between text-sm"><span>Documented decisions</span><span className="font-semibold">{completedChecks} / {checks.length}</span></div><Progress value={checklistProgress} /></div>
+                  {checks.length === 0 ? <div className="py-10 text-center text-sm text-muted-foreground">Run matching to initialise the year-end checklist.</div> : checks.map(check => {
+                    const draft = confirmationDrafts[check.id] ?? { status: check.status, notes: check.notes ?? "" };
+                    const change = (patch: Partial<typeof draft>) => setConfirmationDrafts(current => ({ ...current, [check.id]: { ...draft, ...patch } }));
+                    return <div key={check.id} className="space-y-3 rounded-xl border p-4">
+                      <div className="flex flex-wrap items-start justify-between gap-2"><div><p className="text-xs text-muted-foreground">{check.category}</p><h3 className="font-semibold text-sm">{check.title}</h3></div><Badge variant={isDocumentedConfirmation(check) ? "default" : "secondary"}>{isDocumentedConfirmation(check) ? "Documented" : check.status.replace(/_/g, " ")}</Badge></div>
+                      <p className="text-sm">{confirmationQuestion(check.check_key, check.title)}</p>
+                      <Label htmlFor={`confirmation-${check.id}`}>Evidence reference, response or reason</Label>
+                      <Textarea id={`confirmation-${check.id}`} value={draft.notes} rows={3} maxLength={2000} disabled={!mayPrepare || updateCheck.isPending} onChange={e => change({ notes: e.target.value })} placeholder="Record source documents, client response, accounting treatment or the outstanding question." />
+                      <div className="flex flex-wrap items-center gap-2"><Select value={draft.status} onValueChange={status => change({ status })} disabled={!mayPrepare || updateCheck.isPending}><SelectTrigger className="w-full sm:w-44"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="not_started">Not started</SelectItem><SelectItem value="in_progress">In progress</SelectItem><SelectItem value="complete">Complete</SelectItem><SelectItem value="blocked">Awaiting information</SelectItem><SelectItem value="not_applicable">Not applicable</SelectItem></SelectContent></Select><Button variant="outline" disabled={!mayPrepare || updateCheck.isPending || !confirmationDrafts[check.id]} onClick={() => updateCheck.mutate({ id: check.id, ...draft })}>Save confirmation</Button></div>
+                      {check.completed_at && <p className="text-xs text-muted-foreground">Recorded decision: {check.completed_at.slice(0,10)}</p>}
+                    </div>;
+                  })}
+                  {checks.length > 0 && checklistProgress === 100 && <div className="flex items-center gap-3 rounded-lg border p-4 text-sm"><CheckCircle2 className="h-5 w-5 text-primary" /><span>All visible checklist decisions are documented. This is not independent approval or statutory filing clearance.</span></div>}
+                  </>}
                 </CardContent>
               </Card>
             </TabsContent>

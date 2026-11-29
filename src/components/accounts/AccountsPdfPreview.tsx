@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Printer } from "lucide-react";
 import type { TBEntry } from "./TrialBalanceStep";
+import { debitBalance, presentedBalance, statementTotals } from "@/lib/accountsDraftMath";
 import type { AccountsRoundingBasis } from "@/lib/accountsCompliance";
 import type { DirectorsReportData } from "./DirectorsReportStep";
 import type { NotesData } from "./NotesToAccountsStep";
@@ -14,7 +15,7 @@ const formatAmount = (valuePence: number, roundingBasis: AccountsRoundingBasis) 
 };
 
 function netBalance(entry: TBEntry) {
-  return (entry.debit_pence + entry.adjustment_debit_pence) - (entry.credit_pence + entry.adjustment_credit_pence);
+  return debitBalance(entry);
 }
 
 type Props = {
@@ -42,7 +43,7 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
     if (!win) return;
     win.document.write(`
       <!DOCTYPE html>
-      <html><head><title>${clientName} - Statutory Accounts</title>
+      <html><head><title>Draft accounts preview</title>
       <style>
         @page { margin: 2cm; size: A4; }
         @media print { .page-break { page-break-before: always; } }
@@ -75,7 +76,7 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
         .footer { margin-top: 30pt; font-size: 8pt; color: #999; text-align: center; border-top: 0.5pt solid #ccc; padding-top: 6pt; }
         .bs-statement { font-style: italic; font-size: 10pt; margin-top: 16pt; border: 1pt solid #ddd; padding: 12pt; background: #fafafa; }
       </style></head><body>${content.innerHTML}
-      <div class="footer">Produced by PracticeCraft &bull; ${standard} &bull; Draft — Subject to review</div>
+      <div class="footer">TaxLounge &bull; Draft — Not approved or suitable for filing</div>
       </body></html>
     `);
     win.document.close();
@@ -89,7 +90,7 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
 
   const byType = (type: string) => entries.filter(e => e.account_type === type);
   const incomeEntries = byType("income");
-  const totalIncome = incomeEntries.reduce((a, e) => a + Math.abs(netBalance(e)), 0);
+  const totalIncome = incomeEntries.reduce((a, e) => a + presentedBalance(e), 0);
   const cosEntries = entries.filter(e => e.account_type === "expense" && e.account_code.startsWith("5"));
   const totalCOS = cosEntries.reduce((a, e) => a + netBalance(e), 0);
   const grossProfit = totalIncome - totalCOS;
@@ -106,19 +107,20 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
 
   const currentLiabilityEntries = byType("liability").filter(e => !e.account_code.startsWith("25"));
   const longTermLiabilityEntries = byType("liability").filter(e => e.account_code.startsWith("25"));
-  const totalCurrentLiabilities = currentLiabilityEntries.reduce((a, e) => a + Math.abs(netBalance(e)), 0);
-  const totalLongTermLiabilities = longTermLiabilityEntries.reduce((a, e) => a + Math.abs(netBalance(e)), 0);
+  const totalCurrentLiabilities = currentLiabilityEntries.reduce((a, e) => a + presentedBalance(e), 0);
+  const totalLongTermLiabilities = longTermLiabilityEntries.reduce((a, e) => a + presentedBalance(e), 0);
   const netCurrentAssets = totalCurrentAssets - totalCurrentLiabilities;
   const totalNetAssets = totalFixedAssets + netCurrentAssets - totalLongTermLiabilities;
 
   const equityEntries = byType("equity");
-  const totalEquity = equityEntries.reduce((a, e) => a + Math.abs(netBalance(e)), 0);
+  const totalEquity = equityEntries.reduce((a, e) => a + presentedBalance(e), 0);
+  const reconciliation = statementTotals(entries);
 
   const renderSection = (title: string, items: TBEntry[], total: number, totalLabel: string) => (
     <>
       <tr className="section"><td colSpan={3}>{title}</td></tr>
       {items.map((e, i) => (
-        <tr key={i}><td style={{ paddingLeft: "24pt" }}>{e.account_name}</td><td></td><td className="amt">{pence(Math.abs(netBalance(e)))}</td></tr>
+        <tr key={i}><td style={{ paddingLeft: "24pt" }}>{e.account_name}</td><td></td><td className="amt">{pence(presentedBalance(e))}</td></tr>
       ))}
       <tr className="subtotal"><td>{totalLabel}</td><td></td><td className="amt">{pence(total)}</td></tr>
     </>
@@ -127,7 +129,7 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
-        <h3 className="text-sm font-semibold text-muted-foreground">Statutory Accounts Preview</h3>
+        <h3 className="text-sm font-semibold text-muted-foreground">Draft accounts preview</h3>
         <Button variant="outline" size="sm" onClick={handlePrint} className="gap-2">
           <Printer className="w-4 h-4" /> Print / Save PDF
         </Button>
@@ -137,11 +139,14 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
         <CardContent className="p-8 font-serif" ref={printRef}>
           {/* ═══ COVER PAGE ═══ */}
           <div className="cover">
+            <p style={{ fontWeight: "bold" }}>DRAFT — NOT APPROVED OR FOR FILING</p>
+            <p style={{ fontSize: "10pt" }}>Current-period visual preview only. Verify all classifications, statutory disclosures and comparative figures separately.</p>
+            {reconciliation.difference !== 0 && <p style={{ fontWeight: "bold" }}>Unreconciled difference: {pence(reconciliation.difference)}</p>}
             <h1>{clientName}</h1>
             {companyNumber && <div className="co-num">Registered Number: {companyNumber}</div>}
             <h2>{isSoleTrader ? "Unaudited Accounts" : isPartnership ? "Partnership Accounts" : "Unaudited Financial Statements"}</h2>
             <div className="period">For the period {fmtDate(periodStart)} to {fmtDate(periodEnd)}</div>
-            <div className="standard">{standard} · rounded to {roundingBasis === "thousands" ? "£000" : "whole pounds"}{comparativesRequired ? " · comparative figures enabled" : ""}</div>
+            <div className="standard">{standard} · rounded to {roundingBasis === "thousands" ? "£000" : "whole pounds"}{comparativesRequired ? " · comparative figures must be reviewed in the interactive workpaper" : ""}</div>
           </div>
 
           {/* ═══ CONTENTS ═══ */}
@@ -178,7 +183,7 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
 
           {/* ═══ ACCOUNTANT'S REPORT ═══ */}
           <div className="page-break" />
-          <div className="section-title">Chartered Accountant's Report to the {isLtd ? "Director(s)" : "Proprietor"}</div>
+          <div className="section-title">Draft accountant report template for the {isLtd ? "Director(s)" : "Proprietor"}</div>
           <p className="report-para">
             In accordance with the engagement letter dated [date], we have compiled the financial statements of{" "}
             <strong>{clientName}</strong> for the period {fmtDate(periodStart)} to {fmtDate(periodEnd)}{" "}
@@ -194,7 +199,7 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
           )}
           <div className="signature-block">
             <p>[Practice Name]</p>
-            <p>Chartered Accountants</p>
+            <p>[Verified professional designation]</p>
             <p>[Address]</p>
             <p>Date: ........................</p>
           </div>
@@ -263,7 +268,7 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
               {renderSection(isSoleTrader ? "Income" : "Turnover", incomeEntries, totalIncome, "Total Turnover")}
               {cosEntries.length > 0 && renderSection("Cost of Sales", cosEntries, totalCOS, "Total Cost of Sales")}
               <tr className="subtotal"><td>Gross Profit</td><td></td><td className="amt">{pence(grossProfit)}</td></tr>
-              {renderSection(isSoleTrader ? "Allowable Expenses" : "Administrative Expenses", overheadEntries, totalOverheads, "Total Administrative Expenses")}
+              {renderSection(isSoleTrader ? "Expenses — tax treatment unconfirmed" : "Administrative Expenses", overheadEntries, totalOverheads, "Total Administrative Expenses")}
               <tr className="total">
                 <td>{isSoleTrader ? "Net Profit / (Loss)" : "Net Profit Before Taxation"}</td>
                 <td></td>
@@ -307,7 +312,7 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
                 <>
                   <tr className="section"><td colSpan={3}>Creditors: Amounts Falling Due Within One Year</td></tr>
                   {currentLiabilityEntries.map((e, i) => (
-                    <tr key={i}><td style={{ paddingLeft: "24pt" }}>{e.account_name}</td><td></td><td className="amt">({pence(Math.abs(netBalance(e)))})</td></tr>
+                    <tr key={i}><td style={{ paddingLeft: "24pt" }}>{e.account_name}</td><td></td><td className="amt">{pence(-presentedBalance(e))}</td></tr>
                   ))}
                   <tr className="subtotal"><td>Net Current Assets / (Liabilities)</td><td></td><td className="amt">{netCurrentAssets < 0 ? `(${pence(Math.abs(netCurrentAssets))})` : pence(netCurrentAssets)}</td></tr>
                 </>
@@ -318,7 +323,7 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
                 <>
                   <tr className="section"><td colSpan={3}>Creditors: Amounts Falling Due After More Than One Year</td></tr>
                   {longTermLiabilityEntries.map((e, i) => (
-                    <tr key={i}><td style={{ paddingLeft: "24pt" }}>{e.account_name}</td><td></td><td className="amt">({pence(Math.abs(netBalance(e)))})</td></tr>
+                    <tr key={i}><td style={{ paddingLeft: "24pt" }}>{e.account_name}</td><td></td><td className="amt">{pence(-presentedBalance(e))}</td></tr>
                   ))}
                 </>
               )}
@@ -328,7 +333,7 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
               {/* Capital & Reserves */}
               <tr className="section"><td colSpan={3}>{isSoleTrader ? "Capital" : isPartnership ? "Partners' Capital" : "Capital and Reserves"}</td></tr>
               {equityEntries.map((e, i) => (
-                <tr key={i}><td style={{ paddingLeft: "24pt" }}>{e.account_name}</td><td></td><td className="amt">{pence(Math.abs(netBalance(e)))}</td></tr>
+                <tr key={i}><td style={{ paddingLeft: "24pt" }}>{e.account_name}</td><td></td><td className="amt">{pence(presentedBalance(e))}</td></tr>
               ))}
               <tr><td style={{ paddingLeft: "24pt" }}>Profit for the financial period</td><td></td><td className="amt">{pence(netProfit)}</td></tr>
               <tr className="total">
@@ -343,8 +348,8 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
           <div className="bs-statement">
             {isLtd ? (
               <>
-                <p>For the period ending {fmtDate(periodEnd)} the company was entitled to exemption from audit under section 477 of the Companies Act 2006.</p>
-                <p style={{ marginTop: "8pt" }}>The members have not required the company to obtain an audit of its accounts for the period in question in accordance with section 476.</p>
+                <p>Audit exemption eligibility and any statutory statements must be confirmed by the accountant before release.</p>
+                <p style={{ marginTop: "8pt" }}>Confirm whether members have requested an audit and document the applicable statutory requirements.</p>
                 <p style={{ marginTop: "8pt" }}>The directors acknowledge their responsibilities for complying with the requirements of the Act with respect to accounting records and the preparation of accounts.</p>
                 <p style={{ marginTop: "8pt" }}>These accounts were approved by the Board of Directors on {directorsReport?.approvalDate ? fmtDate(directorsReport.approvalDate) : "........................"} and signed on its behalf by:</p>
               </>
@@ -370,7 +375,7 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
           <p className="report-para" style={{ whiteSpace: "pre-wrap" }}>{notesData?.depreciationPolicy || "Depreciation is provided at rates calculated to write off the cost of fixed assets over their expected useful lives."}</p>
 
           <div className="sub-title">2. Going Concern</div>
-          <p className="report-para">{notesData?.goingConcern || "The directors have a reasonable expectation that the company has adequate resources to continue in operational existence for the foreseeable future."}</p>
+          <p className="report-para">{notesData?.goingConcern || "[Record and review the going-concern assessment.]"}</p>
 
           {notesData?.employeesAvgNumber && (
             <>
@@ -381,10 +386,10 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
           )}
 
           <div className="sub-title">{notesData?.employeesAvgNumber ? "4" : "3"}. Related Party Transactions</div>
-          <p className="report-para">{notesData?.relatedPartyTransactions || "There were no related party transactions during the period that require disclosure."}</p>
+          <p className="report-para">{notesData?.relatedPartyTransactions || "[Confirm related-party transactions and applicable disclosures.]"}</p>
 
           <div className="sub-title">{notesData?.employeesAvgNumber ? "5" : "4"}. Post Balance Sheet Events</div>
-          <p className="report-para">{notesData?.postBalanceSheetEvents || "There have been no significant events since the balance sheet date that require disclosure."}</p>
+          <p className="report-para">{notesData?.postBalanceSheetEvents || "[Confirm post-balance-sheet events and applicable disclosures.]"}</p>
 
           {/* ═══ DETAILED P&L ═══ */}
           {!isSoleTrader && (
@@ -397,7 +402,7 @@ export function AccountsPdfPreview({ entries, entityType, standard, periodStart,
                 <tbody>
                   <tr className="section"><td colSpan={2}>Turnover</td></tr>
                   {incomeEntries.map((e, i) => (
-                    <tr key={i}><td style={{ paddingLeft: "24pt" }}>{e.account_name}</td><td className="amt">{pence(Math.abs(netBalance(e)))}</td></tr>
+                    <tr key={i}><td style={{ paddingLeft: "24pt" }}>{e.account_name}</td><td className="amt">{pence(presentedBalance(e))}</td></tr>
                   ))}
                   <tr className="subtotal"><td>Total Turnover</td><td className="amt">{pence(totalIncome)}</td></tr>
 

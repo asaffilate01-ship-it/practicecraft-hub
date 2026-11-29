@@ -198,6 +198,23 @@ export default function PortalHomePage() {
         </Card>
       </div>
 
+      <Card className="workspace-panel">
+        <CardContent className="p-4 sm:p-5 space-y-4">
+          <div><h2 className="font-semibold">Send your accounting records</h2><p className="text-sm text-muted-foreground">Choose what you want to send to the accounting team. Each upload is received for review, not automatically posted.</p></div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
+            {[
+              ["receipt", "Receipts & expenses", "Take a receipt photo or upload files"],
+              ["invoice", "Sales & supplier invoices", "Invoices and credit notes"],
+              ["bank_statement", "Bank & card statements", "PDF, CSV or spreadsheet exports"],
+              ["prior_accounts", "Previous accounts", "Signed statements and comparatives"],
+              ["trial_balance", "Trial balances", "Ledger exports and opening balances"],
+              ["working_papers", "Year-end evidence", "Assets, loans, stock and adjustments"],
+            ].map(([id, label, description]) => <Link key={id} to={`/portal/documents?category=${id}`} className="flex min-h-16 items-center gap-3 rounded-xl border p-3 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring"><Upload className="h-4 w-4 shrink-0 text-primary" /><div className="min-w-0"><span className="block text-sm font-semibold">{label}</span><span className="block text-xs text-muted-foreground">{description}</span></div></Link>)}
+          </div>
+          <Link to="/portal/documents" className="text-sm font-medium text-primary underline-offset-4 hover:underline">View all evidence categories and received documents</Link>
+        </CardContent>
+      </Card>
+
       {/* Document requests (alerts) */}
       {docRequests.length > 0 && (
         <Card>
@@ -210,7 +227,7 @@ export default function PortalHomePage() {
                   <div className="flex items-center gap-2">
                     {r.due_date && <DueDatePill dueDate={r.due_date} />}
                     <Button variant="outline" size="sm" asChild>
-                      <Link to="/portal/documents">Upload</Link>
+                      <Link to={`/portal/documents?request=${r.id}`}>Attach evidence</Link>
                     </Button>
                   </div>
                 </div>

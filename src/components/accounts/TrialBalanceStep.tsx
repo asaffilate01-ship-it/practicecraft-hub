@@ -2,6 +2,8 @@ import { useState, useRef, useCallback, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
+import { usePermissions } from "@/hooks/usePermissions";
+import { validateTrialBalance, statementTotals } from "@/lib/accountsDraftMath";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -146,47 +148,54 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
   const [showComp, setShowComp] = useState(initialShowComp);
   const [showBfDialog, setShowBfDialog] = useState(false);
   const { user } = useAuth();
+  const { tenantId, can, userKind, loading } = usePermissions();
+  const mayPrepare = !!user && !!tenantId && !loading && userKind === "staff" && can("accounts", "prepare");
+  const [importing, setImporting] = useState(false);
   const gridRef = useRef<HTMLDivElement>(null);
 
-  const { data: profile } = useQuery({
-    queryKey: ["profile", user?.id],
+  const currentPeriod = useQuery({
+    queryKey: ["tb-current-period", tenantId, user?.id, clientId, periodId],
+    enabled: mayPrepare && !!clientId && !!periodId,
     queryFn: async () => {
-      const { data } = await supabase.from("profiles").select("tenant_id").eq("id", user!.id).single();
+      const { data, error } = await supabase.from("accounts_periods").select("id, period_start, period_end").eq("tenant_id", tenantId!).eq("client_id", clientId!).eq("id", periodId!).single();
+      if (error) throw error;
       return data;
     },
-    enabled: !!user,
   });
+  const scopedPeriod = currentPeriod.isSuccess && !currentPeriod.isError ? currentPeriod.data : undefined;
 
   // Load CoA for account search/autocomplete
   const { data: coaAccounts = [] } = useQuery({
-    queryKey: ["coa-for-tb", profile?.tenant_id],
+    queryKey: ["coa-for-tb", tenantId, user?.id],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("chart_of_accounts")
         .select("code, name, account_type")
-        .eq("tenant_id", profile!.tenant_id)
+        .eq("tenant_id", tenantId!)
         .eq("is_active", true)
         .order("code");
       if (error) throw error;
       return data || [];
     },
-    enabled: !!profile?.tenant_id,
+    enabled: mayPrepare,
   });
 
   const { data: priorPeriods = [] } = useQuery({
-    queryKey: ["prior-periods", clientId, periodId],
+    queryKey: ["prior-periods", clientId, periodId, tenantId, user?.id, scopedPeriod?.period_start],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("accounts_periods")
         .select("id, period_start, period_end, status")
+        .eq("tenant_id", tenantId!)
         .eq("client_id", clientId!)
+        .lt("period_end", scopedPeriod!.period_start)
         .neq("id", periodId!)
         .order("period_end", { ascending: false })
         .limit(10);
       if (error) throw error;
       return data;
     },
-    enabled: !!clientId && !!periodId,
+    enabled: mayPrepare && !!clientId && !!scopedPeriod,
   });
 
   // Keyboard navigation: Tab/Enter moves to next cell, Shift+Tab goes back
@@ -228,70 +237,77 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
   }, [entries.length]);
 
   const pullFromLedger = async () => {
-    if (!profile?.tenant_id) { toast.error("No tenant"); return; }
+    if (!mayPrepare || !can("ledger", "view") || !tenantId || !clientId || !scopedPeriod || importing || entries.length) return;
+    setImporting(true);
     try {
-      const { data: accounts, error: accErr } = await supabase
-        .from("chart_of_accounts").select("id, code, name, account_type").eq("tenant_id", profile.tenant_id).order("code");
+      const { data: accounts, error: accErr } = await supabase.from("chart_of_accounts").select("id, code, name, account_type").eq("tenant_id", tenantId).order("code");
       if (accErr) throw accErr;
-
-      let journalQuery = supabase.from("journal_entries").select("id, journal_lines(account_id, debit, credit)").eq("is_posted", true);
-      if (clientId) journalQuery = journalQuery.eq("client_id", clientId);
-      const { data: journals, error: jErr } = await journalQuery;
-      if (jErr) throw jErr;
-
-      const balances: Record<string, { debit: number; credit: number }> = {};
-      (journals || []).forEach((j: any) => {
-        (j.journal_lines || []).forEach((line: any) => {
-          if (!balances[line.account_id]) balances[line.account_id] = { debit: 0, credit: 0 };
-          balances[line.account_id].debit += parseFloat(line.debit) || 0;
-          balances[line.account_id].credit += parseFloat(line.credit) || 0;
-        });
-      });
-
-      const tbEntries: TBEntry[] = (accounts || [])
-        .filter(a => balances[a.id])
-        .map((a, i) => ({
-          account_code: a.code, account_name: a.name, account_type: a.account_type,
-          debit_pence: Math.round((balances[a.id]?.debit || 0) * 100),
-          credit_pence: Math.round((balances[a.id]?.credit || 0) * 100),
-          adjustment_debit_pence: 0, adjustment_credit_pence: 0, adjustment_notes: "",
-          sort_order: (i + 1) * 10, comparative_debit_pence: 0, comparative_credit_pence: 0,
-        }));
-
-      if (tbEntries.length === 0) {
-        toast.info("No posted journal entries found — trial balance is empty");
-      } else {
-        onChange(tbEntries);
-        toast.success(`Pulled ${tbEntries.length} accounts from the ledger`);
+      const journals = await supabase.from("journal_entries").select("id", { count: "exact" }).eq("tenant_id", tenantId).eq("client_id", clientId).eq("is_posted", true)
+        .gte("entry_date", scopedPeriod.period_start).lte("entry_date", scopedPeriod.period_end).limit(100);
+      if (journals.error || journals.count == null || journals.data.length !== journals.count) throw new Error("Full posted-journal list unavailable. Use a verified trial balance export for larger periods.");
+      if (!journals.data.length) throw new Error("No posted journals in the selected period");
+      const lines = await supabase.from("journal_lines").select("journal_entry_id, account_id, debit, credit", { count: "exact" }).in("journal_entry_id", journals.data.map(j => j.id)).limit(1000);
+      if (lines.error || lines.count == null || lines.data.length !== lines.count) throw new Error("Complete journal lines unavailable; import stopped");
+      const balances = new Map<string, { debit: number; credit: number }>();
+      const journalTotals = new Map(journals.data.map(j => [j.id, { debit: 0, credit: 0, count: 0 }]));
+      const pence = (value: number) => {
+        const amount = Math.round(value * 100);
+        if (!Number.isFinite(value) || value < 0 || !Number.isSafeInteger(amount) || Math.abs(value * 100 - amount) > 0.00001) throw new Error("Invalid journal amount");
+        return amount;
+      };
+      for (const line of lines.data) {
+        const account = accounts.find(a => a.id === line.account_id);
+        const journal = journalTotals.get(line.journal_entry_id);
+        if (!account || !journal) throw new Error("A posted journal refers to an unavailable account");
+        const debit = pence(line.debit), credit = pence(line.credit);
+        if ((debit === 0) === (credit === 0)) throw new Error("A journal line must have a single nonzero side");
+        const total = balances.get(account.id) ?? { debit: 0, credit: 0 };
+        total.debit += debit; total.credit += credit; balances.set(account.id, total);
+        journal.debit += debit; journal.credit += credit; journal.count++;
       }
-    } catch (err: any) { toast.error(err.message); }
+      if ([...journalTotals.values()].some(j => j.count < 2 || !Number.isSafeInteger(j.debit) || !Number.isSafeInteger(j.credit) || j.debit !== j.credit)) throw new Error("Incomplete or unbalanced posted journal; correct the ledger before importing");
+      const rows: TBEntry[] = accounts.filter(a => balances.has(a.id)).map((a, i) => ({
+        account_code: a.code, account_name: a.name, account_type: a.account_type, debit_pence: balances.get(a.id)!.debit, credit_pence: balances.get(a.id)!.credit,
+        adjustment_debit_pence: 0, adjustment_credit_pence: 0, adjustment_notes: "Period movements only — verify opening balances separately",
+        sort_order: (i + 1) * 10, comparative_debit_pence: 0, comparative_credit_pence: 0,
+      }));
+      validateTrialBalance(rows);
+      onChange(rows);
+      toast.success("Posted period movements imported into the draft. Opening balances must be reconciled separately.");
+    } catch (err: unknown) { toast.error(err instanceof Error ? err.message : "Ledger import unavailable"); }
+    finally { setImporting(false); }
   };
 
   const bringForward = async (sourcePeriodId: string) => {
+    if (!mayPrepare || !tenantId || !clientId || !scopedPeriod || importing || !priorPeriods.some(p => p.id === sourcePeriodId)) return;
+    setImporting(true);
     try {
-      const { data: priorTB, error } = await supabase
-        .from("trial_balance_entries").select("*").eq("period_id", sourcePeriodId).order("sort_order");
-      if (error) throw error;
-      if (!priorTB || priorTB.length === 0) { toast.error("No trial balance found for the selected prior period"); return; }
-
-      const newEntries: TBEntry[] = priorTB.map((e: any) => {
-        const priorAdjDr = (e.debit_pence || 0) + (e.adjustment_debit_pence || 0);
-        const priorAdjCr = (e.credit_pence || 0) + (e.adjustment_credit_pence || 0);
-        const isBalanceSheet = ["asset", "liability", "equity"].includes(e.account_type);
-        return {
-          account_code: e.account_code, account_name: e.account_name, account_type: e.account_type,
-          debit_pence: isBalanceSheet ? priorAdjDr : 0, credit_pence: isBalanceSheet ? priorAdjCr : 0,
-          adjustment_debit_pence: 0, adjustment_credit_pence: 0, adjustment_notes: "",
-          sort_order: e.sort_order,
-          comparative_debit_pence: priorAdjDr, comparative_credit_pence: priorAdjCr,
-        };
+      const source = await supabase.from("accounts_periods").select("id").eq("tenant_id", tenantId).eq("client_id", clientId).eq("id", sourcePeriodId).lt("period_end", scopedPeriod.period_start).single();
+      if (source.error || !source.data) throw new Error("Prior accounting period unavailable");
+      const approval = await supabase.from("accounts_compliance_profiles").select("id, status").eq("tenant_id", tenantId).eq("period_id", sourcePeriodId).eq("status", "locked").single();
+      if (approval.error || !approval.data) throw new Error("Only independently locked prior accounts can supply comparative figures");
+      const prior = await supabase.from("trial_balance_entries").select("*", { count: "exact" }).eq("tenant_id", tenantId).eq("period_id", sourcePeriodId).order("sort_order");
+      if (prior.error || prior.count == null || prior.data.length !== prior.count) throw new Error("Complete prior trial balance unavailable");
+      const priorRows: TBEntry[] = prior.data.map(row => ({ ...row, adjustment_notes: row.adjustment_notes ?? "" }));
+      validateTrialBalance(priorRows);
+      if (statementTotals(priorRows).difference !== 0) throw new Error("Prior trial balance does not reconcile");
+      if (entries.length) validateTrialBalance(entries);
+      const byCode = new Map(priorRows.map(row => [row.account_code.trim(), row]));
+      const merged = entries.map(row => {
+        const sourceRow = byCode.get(row.account_code.trim());
+        if (!sourceRow) return { ...row, comparative_debit_pence: 0, comparative_credit_pence: 0 };
+        if (row.account_type !== sourceRow.account_type) throw new Error("Account classification changed: " + row.account_code + ". Reconcile the mapping first.");
+        byCode.delete(row.account_code.trim());
+        return { ...row, comparative_debit_pence: sourceRow.debit_pence + sourceRow.adjustment_debit_pence, comparative_credit_pence: sourceRow.credit_pence + sourceRow.adjustment_credit_pence };
       });
-
-      onChange(newEntries);
+      for (const row of byCode.values()) merged.push({ account_code: row.account_code, account_name: row.account_name, account_type: row.account_type, debit_pence: 0, credit_pence: 0, adjustment_debit_pence: 0, adjustment_credit_pence: 0, adjustment_notes: "Comparative only — confirm opening balance and mapping", sort_order: (merged.length + 1) * 10, comparative_debit_pence: row.debit_pence + row.adjustment_debit_pence, comparative_credit_pence: row.credit_pence + row.adjustment_credit_pence });
+      validateTrialBalance(merged);
+      onChange(merged);
       setShowBfDialog(false);
       setShowComp(true);
-      toast.success(`Brought forward ${newEntries.length} accounts. B/S carried forward, P&L reset to zero.`);
-    } catch (err: any) { toast.error(err.message); }
+      toast.success("Prior comparatives imported. Current balances preserved; opening balances require confirmation.");
+    } catch (err: unknown) { toast.error(err instanceof Error ? err.message : "Comparative import unavailable"); }
+    finally { setImporting(false); }
   };
 
   const loadTemplate = () => {
@@ -388,21 +404,21 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
           <div className="flex items-center justify-between">
             <div>
               <CardTitle className="text-base">Trial Balance</CardTitle>
-              <CardDescription>Type account codes to search CoA. Tab/Enter navigates between cells.</CardDescription>
+              <CardDescription>Import posted period movements into an empty draft, then reconcile opening balances. Prior-year import supplies comparatives only. Existing saved rows are preserved.</CardDescription>
             </div>
             <div className="flex gap-2 flex-wrap">
-              <Button variant="default" size="sm" onClick={pullFromLedger} className="gap-1">
-                <Database className="w-3.5 h-3.5" /> Pull from Ledger
+              <Button variant="default" size="sm" onClick={pullFromLedger} disabled={!scopedPeriod || !mayPrepare || !can("ledger", "view") || importing || entries.length > 0} className="gap-1">
+                <Database className="w-3.5 h-3.5" /> Import Period Movements
               </Button>
               {priorPeriods.length > 0 && (
-                <Button variant="outline" size="sm" onClick={() => setShowBfDialog(true)} className="gap-1">
-                  <RotateCcw className="w-3.5 h-3.5" /> Bring Forward
+                <Button variant="outline" size="sm" onClick={() => setShowBfDialog(true)} disabled={importing || !mayPrepare} className="gap-1">
+                  <RotateCcw className="w-3.5 h-3.5" /> Import Comparatives
                 </Button>
               )}
-              <Button variant="outline" size="sm" onClick={loadTemplate}>
+              <Button variant="outline" size="sm" disabled={importing || entries.length > 0 || !mayPrepare} onClick={loadTemplate}>
                 <Download className="w-3.5 h-3.5 mr-1" /> Load Template
               </Button>
-              <Button variant="outline" size="sm" onClick={handleCSVImport}>
+              <Button variant="outline" size="sm" disabled={importing || entries.length > 0 || !mayPrepare} onClick={handleCSVImport}>
                 <Upload className="w-3.5 h-3.5 mr-1" /> Import CSV
               </Button>
               <Button variant="outline" size="sm" onClick={() => setShowAdj(!showAdj)}>
@@ -521,7 +537,7 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
                       </TableCell>
                     </>}
                     <TableCell className="p-1">
-                      <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => removeRow(idx)}>
+                      <Button variant="ghost" size="sm" className="h-7 w-7 p-0" disabled={!!entry.id || importing} aria-label="Remove unsaved row" onClick={() => removeRow(idx)}>
                         <Trash2 className="w-3.5 h-3.5 text-destructive" />
                       </Button>
                     </TableCell>
@@ -565,19 +581,18 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
       <Dialog open={showBfDialog} onOpenChange={setShowBfDialog}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Bring Forward from Prior Period</DialogTitle>
+            <DialogTitle>Import comparatives from a prior period</DialogTitle>
           </DialogHeader>
           <div className="space-y-3">
             <p className="text-sm text-muted-foreground">
-              Balance sheet accounts carry adjusted balances as opening figures. P&L starts fresh.
-              Prior year adjusted figures become the comparative column.
+              Only internally reviewer-locked prior periods are accepted. Importing replaces the comparative column, not current balances. Confirm opening balances and prior-year mapping separately.
             </p>
             {priorPeriods.length === 0 ? (
               <p className="text-sm text-muted-foreground text-center py-4">No prior periods found.</p>
             ) : (
               <div className="space-y-2">
                 {priorPeriods.map((pp: any) => (
-                  <Button key={pp.id} variant="outline" className="w-full justify-between" onClick={() => bringForward(pp.id)}>
+                  <Button key={pp.id} variant="outline" className="w-full justify-between" disabled={importing} onClick={() => bringForward(pp.id)}>
                     <span>
                       {new Date(pp.period_start).toLocaleDateString("en-GB", { month: "short", year: "numeric" })} – {new Date(pp.period_end).toLocaleDateString("en-GB", { month: "short", year: "numeric" })}
                     </span>

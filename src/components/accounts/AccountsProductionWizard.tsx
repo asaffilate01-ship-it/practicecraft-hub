@@ -1,7 +1,11 @@
 import { useState, useEffect } from "react";
+import { Link } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
+import { usePermissions } from "@/hooks/usePermissions";
+import { retainSavedAccounts, statementTotals } from "@/lib/accountsDraftMath";
+import { isDocumentedConfirmation } from "@/lib/accountsConfirmations";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
@@ -51,6 +55,9 @@ type Props = {
 
 export function AccountsProductionWizard({ period, onClose }: Props) {
   const { user } = useAuth();
+  const { tenantId, role, userKind, can, loading: permissionsLoading } = usePermissions();
+  const allowed = !!user && !!tenantId && tenantId === period.tenant_id && userKind === "staff" && !permissionsLoading && can("accounts", "view");
+  const mayPrepare = allowed && can("accounts", "prepare");
   const queryClient = useQueryClient();
   const [step, setStep] = useState(0);
   const [tbEntries, setTbEntries] = useState<TBEntry[]>([]);
@@ -62,8 +69,12 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
   const [notesData, setNotesData] = useState<NotesData>(defaultNotesData);
   const [directorsData, setDirectorsData] = useState<DirectorsReportData>(defaultDirectorsReportData);
   const [saving, setSaving] = useState(false);
+  const [uncertainSave, setUncertainSave] = useState(false);
+  
 
-  const entityType = period?.clients?.entity_type || "ltd";
+  const entityType = period?.clients?.entity_type || "unknown";
+  const genericSupported = ["ltd", "sole_trader", "partnership"].includes(entityType);
+  const specialistRoute = entityType === "charity" ? "/charities" : entityType === "llp" ? "/partnerships" : null;
   const clientName = period?.clients?.legal_name || "Client";
   const companyNumber = period?.clients?.company_number;
   const utr = period?.clients?.utr;
@@ -90,31 +101,13 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
     return (end.getFullYear() - start.getFullYear()) * 12 + (end.getMonth() - start.getMonth()) + 1;
   })();
 
-  const { data: profile } = useQuery({
-    queryKey: ["profile", user?.id],
-    queryFn: async () => {
-      const { data } = await supabase.from("profiles").select("tenant_id").eq("id", user!.id).single();
-      return data;
-    },
-    enabled: !!user,
-  });
-
-  const { data: roles = [] } = useQuery({
-    queryKey: ["accounts-review-roles", user?.id],
-    queryFn: async () => {
-      const { data, error } = await supabase.from("user_roles").select("role").eq("user_id", user!.id);
-      if (error) throw error;
-      return data.map((item) => item.role);
-    },
-    enabled: !!user,
-  });
-
-  const { data: existingCompliance, isLoading: complianceLoading, refetch: refetchCompliance } = useQuery({
-    queryKey: ["accounts-compliance", period?.id],
+  const { data: existingCompliance, isLoading: complianceLoading, isSuccess: complianceReady, isError: complianceError, refetch: refetchCompliance } = useQuery({
+    queryKey: ["accounts-compliance", period?.id, tenantId, user?.id],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("accounts_compliance_profiles")
         .select("*")
+        .eq("tenant_id", tenantId!)
         .eq("period_id", period.id)
         .maybeSingle();
       if (error) throw error;
@@ -129,41 +122,44 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
         disclosure_checks: (data.disclosure_checks ?? {}) as Record<string, boolean>,
       } satisfies AccountsComplianceProfile;
     },
-    enabled: !!period?.id,
+    enabled: allowed && !!period?.id,
   });
 
   const complianceProfile = existingCompliance
-    ?? defaultComplianceProfile(profile?.tenant_id ?? "", period.id, period.accounts_standard);
+    ?? defaultComplianceProfile(tenantId ?? "", period.id, period.accounts_standard);
   const isLocked = existingCompliance?.status === "locked";
-  const canReview = roles.some((role) => ["super_admin", "firm_owner", "manager"].includes(role));
+  const canReview = allowed && ["super_admin", "firm_owner", "manager"].includes(role ?? "");
 
   // Load existing TB entries
-  const { data: existingTB } = useQuery({
-    queryKey: ["tb-entries", period?.id],
+  const { data: existingTB, isSuccess: tbReady, isError: tbError, refetch: refetchTB } = useQuery({
+    queryKey: ["tb-entries", period?.id, tenantId, user?.id],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("trial_balance_entries")
         .select("*")
+        .eq("tenant_id", tenantId!)
         .eq("period_id", period.id)
         .order("sort_order");
       if (error) throw error;
       return data;
     },
-    enabled: !!period?.id,
+    enabled: allowed && !!period?.id,
   });
 
   // Load existing tax computation
-  const { data: existingComp } = useQuery({
-    queryKey: ["tax-comp", period?.id],
+  const { data: existingComp, isSuccess: compReady, isError: compError, refetch: refetchComp } = useQuery({
+    queryKey: ["tax-comp", period?.id, tenantId, user?.id],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("tax_computations")
         .select("*")
+        .eq("tenant_id", tenantId!)
         .eq("period_id", period.id)
         .maybeSingle();
+      if (error) throw error;
       return data;
     },
-    enabled: !!period?.id,
+    enabled: allowed && !!period?.id,
   });
 
   useEffect(() => {
@@ -199,53 +195,63 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
     }
   }, [existingComp]);
 
-  const saveTB = async () => {
-    if (isLocked) {
-      toast.error("Final accounts are locked. A manager must reopen them before editing.");
-      return;
+  const sourcesReady = allowed && complianceReady && !complianceError && tbReady && !tbError && compReady && !compError;
+  const maySave = genericSupported && mayPrepare && sourcesReady && !uncertainSave && !isLocked && existingCompliance?.status !== "prepared";
+  const saveTB = async (): Promise<boolean> => {
+    if (!maySave || !tenantId || !period.id) {
+      toast.error("Accounts cannot be saved until authorised source records are loaded and unlocked.");
+      return false;
     }
-    if (!profile?.tenant_id || !period?.id) return;
     setSaving(true);
     try {
-      await supabase.from("trial_balance_entries").delete().eq("period_id", period.id);
-      if (tbEntries.length > 0) {
-        const rows = tbEntries.map((e, i) => ({
-          tenant_id: profile.tenant_id,
-          period_id: period.id,
-          account_code: e.account_code,
-          account_name: e.account_name,
-          account_type: e.account_type,
-          debit_pence: e.debit_pence,
-          credit_pence: e.credit_pence,
-          adjustment_debit_pence: e.adjustment_debit_pence,
-          adjustment_credit_pence: e.adjustment_credit_pence,
-          adjustment_notes: e.adjustment_notes,
-          sort_order: (i + 1) * 10,
-          comparative_debit_pence: e.comparative_debit_pence || 0,
-          comparative_credit_pence: e.comparative_credit_pence || 0,
-        }));
-        const { error } = await supabase.from("trial_balance_entries").insert(rows);
-        if (error) throw error;
+      // A single bulk upsert is non-destructive. Do not replace or delete saved rows.
+      const fresh = await supabase.from("trial_balance_entries").select("id, account_code, updated_at, brought_forward, source_period_id", { count: "exact" })
+        .eq("tenant_id", tenantId).eq("period_id", period.id);
+      if (fresh.error || fresh.count == null || fresh.data.length !== fresh.count) throw new Error("Complete existing trial balance could not be loaded");
+      const original = existingTB ?? [];
+      if (fresh.data.length !== original.length || fresh.data.some(row => !original.some(saved => saved.id === row.id && saved.updated_at === row.updated_at))) {
+        throw new Error("The saved trial balance has changed. Reopen this period and reconcile the latest version.");
+      }
+      const mapped = retainSavedAccounts(tbEntries, fresh.data);
+      const rows = mapped.map(({ row, previous }, i) => ({
+        id: previous?.id ?? crypto.randomUUID(), tenant_id: tenantId, period_id: period.id,
+        account_code: row.account_code.trim(), account_name: row.account_name.trim(), account_type: row.account_type,
+        debit_pence: row.debit_pence, credit_pence: row.credit_pence, adjustment_debit_pence: row.adjustment_debit_pence,
+        adjustment_credit_pence: row.adjustment_credit_pence, adjustment_notes: row.adjustment_notes, sort_order: (i + 1) * 10,
+        comparative_debit_pence: row.comparative_debit_pence, comparative_credit_pence: row.comparative_credit_pence,
+        brought_forward: previous?.brought_forward ?? false, source_period_id: previous?.source_period_id ?? null,
+      }));
+      const { data, error } = await supabase.from("trial_balance_entries").upsert(rows, { onConflict: "id" }).select("id");
+      if (error || data?.length !== rows.length) {
+        setUncertainSave(true);
+        throw new Error("Trial balance save not confirmed. Check persisted records before resending.");
+      }
+      const refreshed = await refetchTB();
+      if (!refreshed.isSuccess) {
+        setUncertainSave(true);
+        throw new Error("Trial balance saved but reload failed. Reopen the period before continuing.");
       }
       toast.success("Trial balance saved");
+      return true;
     } catch (error: unknown) {
       toast.error(errorMessage(error));
+      return false;
     } finally {
       setSaving(false);
     }
   };
 
-  const saveTaxComp = async () => {
-    if (isLocked) {
-      toast.error("Final accounts are locked. A manager must reopen them before editing.");
-      return;
+  const saveTaxComp = async (): Promise<boolean> => {
+    if (!maySave || !tenantId || !period.id) {
+      toast.error("Accounts cannot be saved until authorised source records are loaded and unlocked.");
+      return false;
     }
-    if (!profile?.tenant_id || !period?.id) return;
     setSaving(true);
     try {
-      const compType = (entityType === "ltd" || entityType === "llp") ? "ct600" : entityType === "partnership" ? "sa800" : "sa100";
+      if (!genericSupported) throw new Error("Use the specialist entity workspace; no generic tax return will be generated for this entity.");
+      const compType = entityType === "ltd" ? "ct600" : entityType === "partnership" ? "sa800" : "sa100";
       const payload = {
-        tenant_id: profile.tenant_id,
+        tenant_id: tenantId,
         period_id: period.id,
         computation_type: compType,
         form_data: { formData, checks, checkNotes } as Json,
@@ -257,31 +263,37 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
         const { error } = await supabase.from("tax_computations").update({
           form_data: payload.form_data,
           computed_values: payload.computed_values,
-        }).eq("id", existingComp.id);
+        }).eq("id", existingComp.id).eq("tenant_id", tenantId).eq("period_id", period.id).select("id").single();
         if (error) throw error;
       } else {
         const { error } = await supabase.from("tax_computations").insert(payload);
         if (error) throw error;
       }
       queryClient.invalidateQueries({ queryKey: ["tax-comp", period.id] });
-      toast.success("All data saved");
+      toast.success("Tax workpaper saved");
+      return true;
     } catch (error: unknown) {
       toast.error(errorMessage(error));
+      return false;
     } finally {
       setSaving(false);
     }
   };
 
   const saveAll = async () => {
-    await saveTB();
-    await saveTaxComp();
+    if (!await saveTB()) return false;
+    return saveTaxComp();
   };
 
   const markReady = async () => {
-    if (isLocked) return;
+    if (!maySave || saving) return;
     setSaving(true);
     try {
-      await saveAll();
+      const controls = await supabase.from("year_end_checks").select("status, notes", { count: "exact" }).eq("tenant_id", tenantId!).eq("client_id", period.client_id).eq("period_id", period.id);
+      if (controls.error || controls.count == null || controls.count === 0 || controls.data.length !== controls.count || !controls.data.every(isDocumentedConfirmation)) throw new Error("Complete and document all accountant confirmations before requesting review.");
+      retainSavedAccounts(tbEntries, existingTB ?? []);
+      if (statementTotals(tbEntries).difference !== 0 || (complianceProfile.comparatives_required && statementTotals(tbEntries, true).difference !== 0)) throw new Error("Reconcile the adjusted and required comparative trial balances before requesting review.");
+      if (!await saveAll()) throw new Error("Review submission stopped because source saving was not confirmed.");
       const { error } = await supabase.rpc("mark_accounts_prepared", { p_period_id: period.id });
       if (error) throw error;
       await Promise.all([
@@ -298,6 +310,10 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
   };
 
   const currentStep = STEPS[step];
+
+  if (!allowed) return <Card><CardContent className="p-6 text-sm" role="status">Accounts workspace unavailable or access not confirmed. <Button variant="outline" onClick={onClose}>Back</Button></CardContent></Card>;
+  if (!genericSupported) return <Card><CardContent className="space-y-3 p-6"><h2 className="font-semibold">Specialist accounts preparation required</h2><p className="text-sm text-muted-foreground">The generic company/sole-trader/partnership wizard does not yet support the reporting and tax treatment for {entityType}. Existing accounting records have not been changed.</p><div className="flex flex-wrap gap-2"><Button variant="outline" onClick={onClose}>Back</Button>{specialistRoute && <Button asChild><Link to={specialistRoute}>Open specialist workbench</Link></Button>}</div></CardContent></Card>;
+  if (!sourcesReady) return <Card><CardContent className="p-6 text-sm" role="status">{complianceError || tbError || compError ? "Source workpapers could not be loaded. Editing is paused to protect existing records." : "Loading source workpapers…"} <Button variant="outline" onClick={() => { void refetchCompliance(); void refetchTB(); void refetchComp(); }}>Retry</Button> <Button variant="outline" onClick={onClose}>Back</Button></CardContent></Card>;
 
   return (
     <div className="space-y-4">
@@ -318,15 +334,17 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
         </div>
         <div className="flex flex-wrap gap-2">
           {isLocked && <Badge className="gap-1"><LockKeyhole className="h-3 w-3" /> Reviewer locked</Badge>}
-          <Button variant="outline" size="sm" onClick={saveAll} disabled={saving || isLocked || complianceLoading}>
+          <Button variant="outline" size="sm" onClick={saveAll} disabled={saving || !maySave}>
             <Save className="w-3.5 h-3.5 mr-1" /> {saving ? "Saving…" : "Save All"}
           </Button>
-          <Button size="sm" onClick={markReady} disabled={saving || isLocked || complianceLoading}>
+          <Button size="sm" onClick={markReady} disabled={saving || !maySave}>
             <Send className="w-3.5 h-3.5 mr-1" /> Mark Ready for Review
           </Button>
         </div>
       </div>
 
+      {uncertainSave && <p role="alert" className="rounded-lg border border-destructive/40 p-4 text-sm">The previous save could not be verified. Reopen the period and reconcile the stored records before continuing.</p>}
+      <p className="text-xs text-muted-foreground">Draft saves preserve existing account rows. Removing a saved account requires a controlled correction workflow. Navigation alone does not complete or approve a step.</p>
       {/* Step indicator */}
       <Card>
         <CardContent className="py-3">
@@ -334,16 +352,14 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
             {STEPS.map((s, i) => (
               <div key={s.key} className="flex items-center flex-shrink-0">
                 <button
-                  onClick={() => setStep(i)}
+                  disabled={saving} aria-current={i === step ? "step" : undefined} onClick={() => setStep(i)}
                   className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap ${
                     i === step
                       ? "bg-primary text-primary-foreground"
-                      : i < step
-                        ? "bg-[hsl(var(--success))]/10 text-[hsl(var(--success))]"
-                        : "bg-muted text-muted-foreground"
+                      : "bg-muted text-muted-foreground"
                   }`}
                 >
-                  {i < step && <CheckCircle2 className="w-3 h-3" />}
+                  
                   <span>{i + 1}. {s.label}</span>
                 </button>
                 {i < STEPS.length - 1 && <div className="w-3 h-px bg-border mx-0.5" />}
@@ -361,11 +377,13 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
           entries={tbEntries}
           value={complianceProfile}
           canReview={canReview}
+          canPrepare={mayPrepare}
+          onPrepare={markReady}
           currentUserId={user?.id ?? ""}
           onChanged={async () => { await refetchCompliance(); }}
         />
       )}
-      <div className={(isLocked || complianceLoading) && currentStep.key !== "compliance" ? "pointer-events-none opacity-60" : undefined}>
+      <div className={!maySave && currentStep.key !== "compliance" && currentStep.key !== "evidence" ? "pointer-events-none opacity-60" : undefined}>
       {currentStep.key === "evidence" && (
         <EvidenceControlStep
           clientId={period.client_id}
@@ -432,20 +450,20 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
 
       {/* Navigation */}
       <div className="flex items-center justify-between pt-2">
-        <Button variant="outline" disabled={step === 0} onClick={() => setStep(step - 1)}>
+        <Button variant="outline" disabled={step === 0 || saving} onClick={() => setStep(step - 1)}>
           <ArrowLeft className="w-4 h-4 mr-1" /> Previous
         </Button>
         <span className="text-xs text-muted-foreground">Step {step + 1} of {STEPS.length}</span>
         {step < STEPS.length - 1 ? (
-          <Button disabled={complianceLoading || (isLocked && currentStep.key !== "compliance")} onClick={() => {
-            if (["tb", "adj"].includes(currentStep.key)) saveTB();
-            if (["tax_comp", "tax_form", "checklist"].includes(currentStep.key)) saveTaxComp();
+          <Button disabled={saving} onClick={async () => {
+            if (maySave && ["tb", "adj"].includes(currentStep.key) && !await saveTB()) return;
+            if (maySave && ["tax_comp", "tax_form", "checklist"].includes(currentStep.key) && !await saveTaxComp()) return;
             setStep(step + 1);
           }}>
             Next <ArrowRight className="w-4 h-4 ml-1" />
           </Button>
         ) : (
-          <Button onClick={markReady} disabled={saving || isLocked || complianceLoading}>
+          <Button onClick={markReady} disabled={saving || !maySave}>
             <Send className="w-4 h-4 mr-1" /> Complete & Submit for Review
           </Button>
         )}
