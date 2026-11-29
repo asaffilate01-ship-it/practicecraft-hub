@@ -80,7 +80,8 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
   const cutoffScope = { periodId: period.id, start: period.period_start, end: period.period_end };
   const entityType = period?.clients?.entity_type || "unknown";
   const genericSupported = ["ltd", "sole_trader", "partnership"].includes(entityType);
-  const specialistRoute = entityType === "charity" ? "/charities" : entityType === "llp" ? "/partnerships" : null;
+  const specialistPath = entityType === "charity" ? "/charities" : entityType === "llp" ? "/partnerships" : null;
+  const specialistRoute = specialistPath ? specialistPath + "?" + new URLSearchParams({client: period.client_id, period: period.id}).toString() : null;
   const clientName = period?.clients?.legal_name || "Client";
   const companyNumber = period?.clients?.company_number;
   const utr = period?.clients?.utr;
