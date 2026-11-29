@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { usePermissions } from "@/hooks/usePermissions";
-import { retainSavedAccounts, statementTotals } from "@/lib/accountsDraftMath";
+import { retainSavedAccounts, requireReconciledTrialBalance } from "@/lib/accountsDraftMath";
 import { readCutoffWorkpapers } from "@/lib/cutoffWorkpapers";
 import { CutoffWorkpapers } from "./CutoffWorkpapers";
 import { assetSchedule, validateDepreciationDraft } from "@/lib/assetDepreciation";
@@ -307,7 +307,7 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
       validateDepreciationDraft(tbEntries, schedule.totals.charge);
       readCutoffWorkpapers(tbEntries, cutoffScope);
       retainSavedAccounts(tbEntries, existingTB ?? []);
-      if (statementTotals(tbEntries).difference !== 0 || (complianceProfile.comparatives_required && statementTotals(tbEntries, true).difference !== 0)) throw new Error("Reconcile the adjusted and required comparative trial balances before requesting review.");
+      requireReconciledTrialBalance(tbEntries, complianceProfile.comparatives_required);
       if (!await saveAll()) throw new Error("Review submission stopped because source saving was not confirmed.");
       const { error } = await supabase.rpc("mark_accounts_prepared", { p_period_id: period.id });
       if (error) throw error;
