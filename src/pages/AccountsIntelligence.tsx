@@ -58,7 +58,7 @@ export default function AccountsIntelligence() {
   const { tenantId, userKind, role, can, loading: permissionsLoading } = usePermissions();
   const mayView = !!user && !!tenantId && userKind === "staff" && !permissionsLoading && can("accounts", "view");
   const mayPrepare = mayView && can("accounts", "prepare");
-  const [confirmationDrafts, setConfirmationDrafts] = useState<Record<string, { status: string; notes: string }>>({});
+  const [confirmationDrafts, setConfirmationDrafts] = useState<Record<string, { status: string; notes: string; version: string }>>({});
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [params, setParams] = useSearchParams();
@@ -84,6 +84,7 @@ export default function AccountsIntelligence() {
   }});
   const clients=mayView&&clientsQ.isSuccess&&!clientsQ.isError?clientsQ.data:[];
   const selectedClient=clients.find(c=>c.id===clientId);
+  useEffect(()=>{if(selectedClient&&selectedClient.id!==selectedClientId)selectClient(selectedClient.id,selectedClient.legal_name);},[selectedClient,selectedClientId,selectClient]);
   const periodsQ=useQuery({queryKey:["accounts-intelligence-periods",tenantId,user?.id,clientId],enabled:mayView&&!!selectedClient,queryFn:async()=>{
     const result=await supabase.from("accounts_periods").select("id,tenant_id,client_id,period_start,period_end,accounts_standard,status",{count:"exact"}).eq("tenant_id",tenantId!).eq("client_id",clientId).order("period_end",{ascending:false}).limit(250);
     if(result.error||result.count==null||result.data.length!==result.count)throw new Error("Complete accounting period list unavailable.");
@@ -101,7 +102,7 @@ export default function AccountsIntelligence() {
     if(result.error)throw result.error;
     return result.data;
   }});
-  const writeable=scoped&&mayPrepare&&!uncertain&&controlQ.isSuccess&&!controlQ.isError&&isEditableReviewStatus(controlQ.data?.status)&&["draft","in_progress"].includes(selectedPeriod?.status??"");
+  const writeable=scoped&&mayPrepare&&!uncertain&&controlQ.isSuccess&&!controlQ.isError&&isEditableReviewStatus(controlQ.data?.status)&&["open","in_progress"].includes(selectedPeriod?.status??"");
   const matchesQ=useQuery({queryKey:["evidence-matches",periodId,tenantId,clientId,user?.id],enabled:scoped&&can("documents","view")&&can("ledger","view"),queryFn:async()=>{
     const result=await supabase.from("evidence_matches").select("id,bank_transaction_id,document_id,match_type,confidence,status,review_notes,reviewed_at,updated_at",{count:"exact"}).eq("tenant_id",tenantId!).eq("client_id",clientId).eq("period_id",periodId).order("confidence",{ascending:false}).limit(1000);
     if(result.error||result.count==null||result.data.length!==result.count)throw new Error("Complete evidence match list unavailable.");
@@ -141,6 +142,7 @@ export default function AccountsIntelligence() {
   const checksReady=checksQ.isSuccess&&!checksQ.isError;
   const checksError=checksQ.isError,checksLoading=checksQ.isLoading,refetchChecks=checksQ.refetch;
   const matchesLoading=matchesQ.isLoading;
+  const duplicateSourcesReady=can("documents","view")&&duplicatesQ.isSuccess&&!duplicatesQ.isError&&documentsQ.isSuccess&&!documentsQ.isError;
   const sourcesReady=can("documents","view")&&can("ledger","view")&&matchesQ.isSuccess&&!matchesQ.isError&&duplicatesQ.isSuccess&&!duplicatesQ.isError&&documentsQ.isSuccess&&!documentsQ.isError&&transactionsQ.isSuccess&&!transactionsQ.isError;
   const reviewManager=["manager","firm_owner","super_admin"].includes(role??"");
   async function confirmWrite(){
@@ -169,14 +171,22 @@ export default function AccountsIntelligence() {
     const note=reviewNote(decisionNote);
     await confirmWrite();
     const reviewed={reviewed_by_user_id:user!.id,reviewed_at:new Date().toISOString()};
+    const verifyDoc=async(id:string)=>{const shown=documentMap.get(id);if(!shown)throw new Error("Source document unavailable.");const fresh=await supabase.from("documents").select("id,updated_at,status").eq("tenant_id",tenantId!).eq("client_id",clientId).eq("id",id).single();if(fresh.error||!fresh.data||fresh.data.updated_at!==shown.updated_at||fresh.data.status!==shown.status||latest.current.scopeKey!==scopeKey)throw new Error("Source document changed; review the current evidence.");};
     let result:{data:unknown;error:unknown};
     if(decision.kind==="match"){
       const row=matches.find(m=>m.id===decision.id&&m.updated_at===decision.version&&m.status==="suggested");
       if(!sourcesReady||!row||!transactionMap.has(row.bank_transaction_id)||!documentMap.has(row.document_id)||!["confirmed","rejected"].includes(decision.status))throw new Error("Match or source records unavailable; review the current evidence.");
+      await verifyDoc(row.document_id);
+      const shown=transactionMap.get(row.bank_transaction_id)!;
+      const fresh=await supabase.from("bank_transactions").select("id,updated_at,transaction_date,amount_pence").eq("tenant_id",tenantId!).eq("client_id",clientId).eq("id",row.bank_transaction_id).single();
+      if(fresh.error||!fresh.data||fresh.data.updated_at!==shown.updated_at||fresh.data.transaction_date!==shown.transaction_date||fresh.data.amount_pence!==shown.amount_pence)throw new Error("Bank source changed; review again.");
+      await confirmWrite();
       result=await supabase.from("evidence_matches").update({...reviewed,status:decision.status,review_notes:note}).eq("tenant_id",tenantId!).eq("client_id",clientId).eq("period_id",periodId).eq("id",row.id).eq("updated_at",row.updated_at).eq("status","suggested").select("id").single();
     }else if(decision.kind==="duplicate"){
       const row=duplicates.find(m=>m.id===decision.id&&m.updated_at===decision.version&&m.status==="open");
-      if(!sourcesReady||!row||!documentMap.has(row.primary_document_id)||!documentMap.has(row.candidate_document_id)||row.primary_document_id===row.candidate_document_id||!["confirmed_duplicate","not_duplicate"].includes(decision.status))throw new Error("Duplicate or source records unavailable.");
+      if(!duplicateSourcesReady||!row||!documentMap.has(row.primary_document_id)||!documentMap.has(row.candidate_document_id)||row.primary_document_id===row.candidate_document_id||!["confirmed_duplicate","not_duplicate"].includes(decision.status))throw new Error("Duplicate or source records unavailable.");
+      await Promise.all([verifyDoc(row.primary_document_id),verifyDoc(row.candidate_document_id)]);
+      await confirmWrite();
       result=await supabase.from("duplicate_candidates").update({...reviewed,status:decision.status,review_notes:note}).eq("tenant_id",tenantId!).eq("client_id",clientId).eq("period_id",periodId).eq("id",row.id).eq("updated_at",row.updated_at).eq("status","open").select("id").single();
     }else{
       const row=judgements.find(m=>m.id===decision.id&&m.updated_at===decision.version&&m.status==="proposed");
@@ -193,8 +203,8 @@ export default function AccountsIntelligence() {
     const result=await supabase.from("accounting_judgements").insert({tenant_id:tenantId!,client_id:clientId,period_id:periodId,judgement_type:judgement.type,title:judgement.title.trim(),description,amount_pence:judgement.amount.trim()?parsePence(judgement.amount):null,created_by_user_id:user!.id,status:"proposed"}).select("id").single();
     if(result.error||!result.data){setUncertain(true);throw new Error("Judgement save was not confirmed. Reconcile before retrying.");}
   },onSuccess:async()=>{await invalidateWorkspace();setShowJudgement(false);setJudgement({type:"capex",title:"",amount:"",description:""});toast.success("Judgement saved for review.");},onError:(error:Error)=>{void invalidateWorkspace();toast.error(error.message);}});
-  const updateCheck=useMutation({mutationFn:async({id,status,notes}:{id:string;status:string;notes:string})=>{
-    const row=checks.find(check=>check.id===id);
+  const updateCheck=useMutation({mutationFn:async({id,status,notes,version}:{id:string;status:string;notes:string;version:string})=>{
+    const row=checks.find(check=>check.id===id&&check.updated_at===version);
     if(!checksReady||!row)throw new Error("Confirmation unavailable.");
     const payload=validatedConfirmation(status,notes);
     await confirmWrite();
@@ -363,7 +373,7 @@ export default function AccountsIntelligence() {
                           <TableCell className="font-medium">{documentMap.get(candidate.candidate_document_id)?.filename ?? "Document"}</TableCell>
                           <TableCell><div className="font-medium">{candidate.confidence}% likely</div><div className="text-xs capitalize text-muted-foreground">{candidate.detection_method.split("_").join(" ")}</div></TableCell>
                           <TableCell><Badge variant={statusBadge(candidate.status)} className="capitalize">{candidate.status.split("_").join(" ")}</Badge></TableCell>
-                          <TableCell className="text-right">{candidate.status === "open" ? <div className="flex justify-end gap-1"><Button size="sm" variant="outline" disabled={!writeable||saving||!sourcesReady||!documentMap.has(candidate.primary_document_id)||!documentMap.has(candidate.candidate_document_id)} onClick={() => openDecision("duplicate",candidate,"not_duplicate")}>Keep both</Button><Button size="sm" variant="destructive" disabled={!writeable||saving||!sourcesReady||!documentMap.has(candidate.primary_document_id)||!documentMap.has(candidate.candidate_document_id)} onClick={() => openDecision("duplicate",candidate,"confirmed_duplicate")}>Mark duplicate</Button></div> : <span className="text-xs text-muted-foreground">Reviewed</span>}</TableCell>
+                          <TableCell className="text-right">{candidate.status === "open" ? <div className="flex justify-end gap-1"><Button size="sm" variant="outline" disabled={!writeable||saving||!duplicateSourcesReady||!documentMap.has(candidate.primary_document_id)||!documentMap.has(candidate.candidate_document_id)} onClick={() => openDecision("duplicate",candidate,"not_duplicate")}>Keep both</Button><Button size="sm" variant="destructive" disabled={!writeable||saving||!duplicateSourcesReady||!documentMap.has(candidate.primary_document_id)||!documentMap.has(candidate.candidate_document_id)} onClick={() => openDecision("duplicate",candidate,"confirmed_duplicate")}>Mark duplicate</Button></div> : <span className="text-xs text-muted-foreground">Reviewed</span>}</TableCell>
                         </TableRow>
                       ))}</TableBody>
                     </Table>
@@ -399,7 +409,7 @@ export default function AccountsIntelligence() {
                   {checksError ? <div role="alert">Controls unavailable. <Button variant="outline" onClick={() => void refetchChecks()}>Retry</Button></div> : checksLoading ? <p>Loading confirmation questions…</p> : <>
                   <div><div className="mb-2 flex justify-between text-sm"><span>Documented decisions</span><span className="font-semibold">{completedChecks} / {checks.length}</span></div><Progress value={checklistProgress} /></div>
                   {checks.length === 0 ? <div className="py-10 text-center text-sm text-muted-foreground">Initialise the checklist after saving the period compliance controls.</div> : checks.map(check => {
-                    const draft = confirmationDrafts[check.id] ?? { status: check.status, notes: check.notes ?? "" };
+                    const draft = confirmationDrafts[check.id] ?? { status: check.status, notes: check.notes ?? "", version:check.updated_at };
                     const change = (patch: Partial<typeof draft>) => setConfirmationDrafts(current => ({ ...current, [check.id]: { ...draft, ...patch } }));
                     return <div key={check.id} className="space-y-3 rounded-xl border p-4">
                       <div className="flex flex-wrap items-start justify-between gap-2"><div><p className="text-xs text-muted-foreground">{check.category}</p><h3 className="font-semibold text-sm">{check.title}</h3></div><Badge variant={isDocumentedConfirmation(check) ? "default" : "secondary"}>{isDocumentedConfirmation(check) ? "Documented" : check.status.replace(/_/g, " ")}</Badge></div>
