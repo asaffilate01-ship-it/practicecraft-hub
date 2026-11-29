@@ -43,7 +43,7 @@ export function buildFinancialPdfRequest(model:string,base64:string){
 const clean=(value:unknown,max:number):value is string=>typeof value==="string"&&value.trim().length>0&&value.length<=max&&!/[\u0000-\u001f\u007f]/.test(value);
 const exact=(value:unknown,keys:string[]):value is Record<string,unknown>=>!!value&&typeof value==="object"&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(key=>Object.prototype.hasOwnProperty.call(value,key));
 export function validateFinancialPdfExtract(value:unknown):FinancialPdfExtract{
-  if(!exact(value,Object.keys(properties))||!["trial_balance","financial_statements","unrecognised"].includes(String(value.kind))||typeof value.partial!=="boolean"||
+  if(!exact(value,Object.keys(properties))||typeof value.kind!=="string"||!["trial_balance","financial_statements","unrecognised"].includes(value.kind)||typeof value.partial!=="boolean"||
     ![value.period_label,value.currency_label,value.unit_label].every(v=>v===null||clean(v,120))||!Array.isArray(value.rows)||value.rows.length>MAX_FINANCIAL_ROWS||
     (value.kind==="unrecognised"?value.rows.length!==0:value.rows.length===0))throw invalid();
   const seen=new Set<string>();
@@ -51,7 +51,7 @@ export function validateFinancialPdfExtract(value:unknown):FinancialPdfExtract{
     if(!exact(row,Object.keys(rowProperties))||typeof row.page!=="number"||!Number.isSafeInteger(row.page)||row.page<1||row.page>10000||
       !clean(row.section,120)||!clean(row.label,180)||!clean(row.column,120)||!clean(row.printed_amount,64)||
       !/^(?:[£$€]?\s*[-+]?\s*\d[\d,. ]*|\(\s*[£$€]?\s*\d[\d,. ]*\s*\)|[-–—])$/.test(row.printed_amount.trim()))throw invalid();
-    const key=JSON.stringify([row.page,row.section,row.label,row.column,row.printed_amount]);
+    const key=JSON.stringify([row.page,row.section,row.label,row.column]);
     if(seen.has(key))throw invalid();
     seen.add(key);
   }
