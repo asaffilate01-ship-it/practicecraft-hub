@@ -5,7 +5,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useClientContext } from "@/contexts/ClientContext";
 import { Link, useSearchParams } from "react-router-dom";
-import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
+import { validAccountingDate, londonAccountingDate } from "@/lib/bookkeepingHandoff";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -80,7 +80,7 @@ export default function AccountsPage() {
   const createPeriod = useMutation({
     mutationFn: async () => {
       if (!mayPrepare || !tenantId || clientsError || !clients.some(c => c.id === newClientId) || (clientFilter && clientFilter !== newClientId)) throw new Error("Choose an authorised client");
-      const date = (v: string) => /^\d{4}-\d{2}-\d{2}$/.test(v) && Number.isFinite(Date.parse(v)) && new Date(v).toISOString().slice(0,10) === v;
+      const date = validAccountingDate;
       if (!date(newPeriodStart) || !date(newPeriodEnd) || newPeriodStart > newPeriodEnd || (newDeadline && (!date(newDeadline) || newDeadline < newPeriodEnd))) throw new Error("Check the period dates and recorded filing deadline");
       const { error } = await supabase.from("accounts_periods").insert({
         tenant_id: tenantId,
@@ -107,7 +107,7 @@ export default function AccountsPage() {
   const closeWizard = () => { setOpenPeriodId(null); setParams(clientFilter ? { client: clientFilter } : {}); void queryClient.invalidateQueries({ queryKey: ["accounts-periods"] }); };
   const count = (n: number) => allowed && isSuccess && !isError ? n : "—";
 
-  const today = new Date().toLocaleDateString("en-CA", { timeZone: "Europe/London" });
+  const today = londonAccountingDate();
   const openPeriods = periods.filter((p: any) => ["open", "in_progress", "review"].includes(p.status)).length;
   const overduePeriods = periods.filter((p: any) => p.filing_deadline && p.filing_deadline < today && !["filed", "submitted"].includes(p.status)).length;
   const ct600Pending = periods.filter((p: any) => p.ct600_status === "in_progress").length;
