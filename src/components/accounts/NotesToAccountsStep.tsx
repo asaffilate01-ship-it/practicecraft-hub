@@ -7,6 +7,8 @@ import { Separator } from "@/components/ui/separator";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { TBEntry } from "./TrialBalanceStep";
 import type { FixedAsset } from "./FixedAssetScheduleStep";
+import { assetSchedule } from "@/lib/assetDepreciation";
+import { presentedBalance } from "@/lib/accountsDraftMath";
 
 const pence = (v: number) => (v / 100).toFixed(2);
 function netBalance(e: TBEntry) {
@@ -40,7 +42,7 @@ export const defaultNotesData: NotesData = {
   accountingPolicies: "The accounts have been prepared under the historical cost convention and in accordance with FRS 102 Section 1A — Small Entities.",
   basisOfPreparation: "The company has taken advantage of the exemptions available under FRS 102 Section 1A.",
   revenueRecognition: "Revenue is recognised when the company has fulfilled its performance obligations to its customers.",
-  depreciationPolicy: "Depreciation is provided on all tangible fixed assets at rates calculated to write off the cost of each asset, less its estimated residual value, over its expected useful life:\n• Plant & Machinery: 25% reducing balance\n• Fixtures & Fittings: 15% straight line\n• Computer Equipment: 33% straight line\n• Motor Vehicles: 25% reducing balance",
+  depreciationPolicy: "",
   goingConcern: "The directors have a reasonable expectation that the company has adequate resources to continue in operational existence for the foreseeable future. The company therefore continues to adopt the going concern basis in preparing its financial statements.",
   employeesAvgNumber: "",
   employeesWagesCost: "",
@@ -65,13 +67,16 @@ type Props = {
   entries: TBEntry[];
   assets: FixedAsset[];
   entityType: string;
+  periodStart?: string;
   periodEnd: string;
   clientName: string;
   standard: string;
   monthsInPeriod: number;
 };
 
-export function NotesToAccountsStep({ notes, onChange, entries, assets, entityType, periodEnd, clientName, standard, monthsInPeriod }: Props) {
+export function NotesToAccountsStep({ notes, onChange, entries, assets, entityType, periodStart, periodEnd, clientName, standard, monthsInPeriod }: Props) {
+  const schedule = periodStart ? assetSchedule(assets,periodStart,periodEnd) : null;
+  const assetAmount = (value: number | null | undefined) => value == null ? "—" : pence(value);
   const isLtd = entityType === "ltd" || entityType === "llp";
   const isSole = entityType === "sole_trader";
 
@@ -153,22 +158,24 @@ export function NotesToAccountsStep({ notes, onChange, entries, assets, entityTy
       {/* Note 3: Fixed Assets (auto-derived) */}
       {assets.length > 0 && (
         <NoteSection number={++noteNum} title="Tangible Fixed Assets">
+          <p className="text-xs text-muted-foreground">Draft closing balances from the asset register. Reconcile against the trial balance before finalising the note.</p>
+          {(!schedule?.valid) && <p role="alert" className="text-xs text-destructive">Complete fixed asset details and policy confirmations before relying on this note.</p>}
           <Table>
             <TableHeader>
               <TableRow>
                 <TableHead className="text-xs">Asset</TableHead>
-                <TableHead className="text-xs text-right">Cost £</TableHead>
-                <TableHead className="text-xs text-right">Dep'n £</TableHead>
+                <TableHead className="text-xs text-right">Closing cost £</TableHead>
+                <TableHead className="text-xs text-right">Closing accumulated dep'n £</TableHead>
                 <TableHead className="text-xs text-right">NBV £</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {assets.map((a) => (
+              {schedule?.rows.map(({asset:a,value}) => (
                 <TableRow key={a.id}>
                   <TableCell className="text-xs">{a.description || a.category}</TableCell>
-                  <TableCell className="text-xs text-right font-mono">{pence(a.costPence)}</TableCell>
-                  <TableCell className="text-xs text-right font-mono">{pence(a.bfDepreciationPence)}</TableCell>
-                  <TableCell className="text-xs text-right font-mono">{pence(a.costPence - a.bfDepreciationPence)}</TableCell>
+                  <TableCell className="text-xs text-right font-mono">{assetAmount(value?.closingCost)}</TableCell>
+                  <TableCell className="text-xs text-right font-mono">{assetAmount(value?.closingDepreciation)}</TableCell>
+                  <TableCell className="text-xs text-right font-mono">{assetAmount(value?.closingNBV)}</TableCell>
                 </TableRow>
               ))}
             </TableBody>
@@ -184,7 +191,7 @@ export function NotesToAccountsStep({ notes, onChange, entries, assets, entityTy
               {debtorEntries.map((e, i) => (
                 <TableRow key={i}>
                   <TableCell className="text-xs">{e.account_name}</TableCell>
-                  <TableCell className="text-xs text-right font-mono">£{pence(Math.abs(netBalance(e)))}</TableCell>
+                  <TableCell className="text-xs text-right font-mono">£{pence(presentedBalance(e))}</TableCell>
                 </TableRow>
               ))}
             </TableBody>
@@ -202,7 +209,7 @@ export function NotesToAccountsStep({ notes, onChange, entries, assets, entityTy
               {creditorEntries.map((e, i) => (
                 <TableRow key={i}>
                   <TableCell className="text-xs">{e.account_name}</TableCell>
-                  <TableCell className="text-xs text-right font-mono">£{pence(Math.abs(netBalance(e)))}</TableCell>
+                  <TableCell className="text-xs text-right font-mono">£{pence(presentedBalance(e))}</TableCell>
                 </TableRow>
               ))}
             </TableBody>
