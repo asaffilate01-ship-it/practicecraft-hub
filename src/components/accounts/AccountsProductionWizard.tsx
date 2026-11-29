@@ -5,6 +5,8 @@ import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { usePermissions } from "@/hooks/usePermissions";
 import { retainSavedAccounts, statementTotals } from "@/lib/accountsDraftMath";
+import { readCutoffWorkpapers } from "@/lib/cutoffWorkpapers";
+import { CutoffWorkpapers } from "./CutoffWorkpapers";
 import { assetSchedule, validateDepreciationDraft } from "@/lib/assetDepreciation";
 import { validPence } from "@/lib/taxWorkpaper";
 import { isDocumentedConfirmation } from "@/lib/accountsConfirmations";
@@ -75,6 +77,7 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
   const [uncertainSave, setUncertainSave] = useState(false);
   
 
+  const cutoffScope = { periodId: period.id, start: period.period_start, end: period.period_end };
   const entityType = period?.clients?.entity_type || "unknown";
   const genericSupported = ["ltd", "sole_trader", "partnership"].includes(entityType);
   const specialistRoute = entityType === "charity" ? "/charities" : entityType === "llp" ? "/partnerships" : null;
@@ -215,6 +218,7 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
       if (fresh.data.length !== original.length || fresh.data.some(row => !original.some(saved => saved.id === row.id && saved.updated_at === row.updated_at))) {
         throw new Error("The saved trial balance has changed. Reopen this period and reconcile the latest version.");
       }
+      readCutoffWorkpapers(tbEntries, cutoffScope);
       const mapped = retainSavedAccounts(tbEntries, fresh.data);
       const rows = mapped.map(({ row, previous }, i) => ({
         id: previous?.id ?? crypto.randomUUID(), tenant_id: tenantId, period_id: period.id,
@@ -299,6 +303,7 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
       const schedule = assetSchedule(assetData.assets, period.period_start, period.period_end);
       if (!schedule.valid || !schedule.totals) throw new Error("Resolve incomplete fixed asset records and accounting depreciation policies before review.");
       validateDepreciationDraft(tbEntries, schedule.totals.charge);
+      readCutoffWorkpapers(tbEntries, cutoffScope);
       retainSavedAccounts(tbEntries, existingTB ?? []);
       if (statementTotals(tbEntries).difference !== 0 || (complianceProfile.comparatives_required && statementTotals(tbEntries, true).difference !== 0)) throw new Error("Reconcile the adjusted and required comparative trial balances before requesting review.");
       if (!await saveAll()) throw new Error("Review submission stopped because source saving was not confirmed.");
@@ -391,7 +396,7 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
           onChanged={async () => { await refetchCompliance(); }}
         />
       )}
-      <div className={!maySave && currentStep.key !== "compliance" && currentStep.key !== "evidence" && currentStep.key !== "fixed_assets" && currentStep.key !== "tax_comp" && currentStep.key !== "tax_form" ? "pointer-events-none opacity-60" : undefined}>
+      <div className={!maySave && currentStep.key !== "compliance" && currentStep.key !== "evidence" && currentStep.key !== "fixed_assets" && currentStep.key !== "tax_comp" && currentStep.key !== "tax_form" && currentStep.key !== "adj" ? "pointer-events-none opacity-60" : undefined}>
       {currentStep.key === "evidence" && (
         <EvidenceControlStep
           clientId={period.client_id}
@@ -401,10 +406,15 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
         />
       )}
       {currentStep.key === "tb" && (
-        <TrialBalanceStep entries={tbEntries} onChange={setTbEntries} entityType={entityType} clientId={period.client_id} periodId={period.id} showComparatives />
+        <TrialBalanceStep entries={tbEntries} onChange={rows=>{if(maySave&&!saving)setTbEntries(rows);}} entityType={entityType} clientId={period.client_id} periodId={period.id} showComparatives />
       )}
       {currentStep.key === "adj" && (
-        <TrialBalanceStep entries={tbEntries} onChange={setTbEntries} entityType={entityType} clientId={period.client_id} periodId={period.id} showAdjustments showComparatives />
+        <div className="space-y-4">
+          <CutoffWorkpapers entries={tbEntries} onChange={setTbEntries} scope={cutoffScope} readOnly={!maySave || saving} />
+          <fieldset disabled={!maySave || saving} className="min-w-0">
+            <TrialBalanceStep entries={tbEntries} onChange={rows=>{if(maySave&&!saving)setTbEntries(rows);}} entityType={entityType} clientId={period.client_id} periodId={period.id} showAdjustments showComparatives />
+          </fieldset>
+        </div>
       )}
       {currentStep.key === "fixed_assets" && (
         <FixedAssetScheduleStep
