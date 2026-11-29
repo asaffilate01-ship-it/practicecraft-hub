@@ -105,6 +105,7 @@ export default function DocumentRequests(){
   const scopeKey=allowed?[tenantId,user?.id,clientScope].join(":"):"";
   const currentScope=useRef(scopeKey);currentScope.current=scopeKey;
   useEffect(()=>{setSelectedId(null);setCreateOpen(false);setClientId("");setTitle("");setDescription("");setCategories([]);setDueDate("");setUncertain(false);},[scopeKey]);
+  useEffect(()=>()=>{currentScope.current="";},[]);
   const clients=useQuery({queryKey:["request-client-options",tenantId,user?.id,clientScope,allowed],enabled:allowed,queryFn:async()=>{
     let q=supabase.from("clients").select("id,legal_name",{count:"exact"}).eq("tenant_id",tenantId!).eq("status","active");
     if(clientScope)q=q.eq("id",clientScope);
@@ -113,7 +114,7 @@ export default function DocumentRequests(){
     return result.data;
   }});
   const requests=useQuery({queryKey:["document-requests",tenantId,user?.id,clientScope,filter,allowed],enabled:allowed,queryFn:async()=>{
-    let q=supabase.from("document_requests").select(requestColumns+",clients(legal_name)",{count:"exact"}).eq("tenant_id",tenantId!);
+    let q=supabase.from("document_requests").select("id,tenant_id,client_id,title,description,document_types,status,due_date,updated_at,completed_at,clients(legal_name)",{count:"exact"}).eq("tenant_id",tenantId!);
     if(clientScope)q=q.eq("client_id",clientScope);
     if(filter==="open")q=q.in("status",OPEN_REQUEST_STATUSES);else if(filter!=="all")q=q.eq("status",filter);
     const result=await q.order("created_at",{ascending:false}).limit(200);
