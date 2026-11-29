@@ -38,9 +38,9 @@ export function validateNewRequest(input:{title:string;description:string;dueDat
 type RequestScope={id:string;tenant_id:string;client_id:string;status:string;document_types:string[]};
 export type LinkedEvidence={id:string;tenant_id:string;client_id:string|null;request_id:string|null;document_type:string;folder_path:string|null;status:string;filename:string;updated_at:string;storage_path:string};
 export function linkedEvidenceCategory(doc:Pick<LinkedEvidence,"folder_path"|"document_type">):EvidenceCategory|null {
-  if(doc.folder_path?.startsWith("/portal/")){
-    const category=doc.folder_path.slice("/portal/".length);
-    const definition=evidenceCategories.find(item=>item.id===category);
+  if(doc.folder_path?.startsWith("/portal/")||doc.folder_path?.startsWith("/staff/")){
+    const category=doc.folder_path.split("/")[2];
+    const definition=doc.folder_path.split("/").length===3?evidenceCategories.find(item=>item.id===category):undefined;
     return definition&&definition.type===doc.document_type?definition.id:null;
   }
   return requestCategory(doc.document_type);
