@@ -81,7 +81,7 @@ export function allocatePartnershipResult(resultPence:number, partners:readonly 
   let remainder=magnitude-allocation.reduce((n,s)=>n+s.amount,0n);
   const order=[...allocation].sort((a,b)=>a.remainder===b.remainder?a.partner.id.localeCompare(b.partner.id):a.remainder>b.remainder?-1:1);
   for(const item of order){if(remainder===0n)break;item.amount++;remainder--;}
-  return allocation.map(s=>({id:s.partner.id,name:s.partner.display_name,percent:s.units/10000,amountPence:Number(s.amount)*(resultPence<0?-1:1)}));
+  return allocation.map(s=>({id:s.partner.id,name:s.partner.display_name,percent:s.units/10000,amountPence:s.amount===0n?0:Number(s.amount)*(resultPence<0?-1:1)}));
 }
 export function signedPence(value:string): number {
   const match=value.trim().match(/^(-?)(\d{1,10})(?:\.(\d{1,2}))?$/);
