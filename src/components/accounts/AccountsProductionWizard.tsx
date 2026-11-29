@@ -5,6 +5,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { usePermissions } from "@/hooks/usePermissions";
 import { retainSavedAccounts, statementTotals } from "@/lib/accountsDraftMath";
+import { assetSchedule, validateDepreciationDraft } from "@/lib/assetDepreciation";
 import { isDocumentedConfirmation } from "@/lib/accountsConfirmations";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -292,6 +293,9 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
     try {
       const controls = await supabase.from("year_end_checks").select("status, notes", { count: "exact" }).eq("tenant_id", tenantId!).eq("client_id", period.client_id).eq("period_id", period.id);
       if (controls.error || controls.count == null || controls.count === 0 || controls.data.length !== controls.count || !controls.data.every(isDocumentedConfirmation)) throw new Error("Complete and document all accountant confirmations before requesting review.");
+      const schedule = assetSchedule(assetData.assets, period.period_start, period.period_end);
+      if (!schedule.valid || !schedule.totals) throw new Error("Resolve incomplete fixed asset records and accounting depreciation policies before review.");
+      validateDepreciationDraft(tbEntries, schedule.totals.charge);
       retainSavedAccounts(tbEntries, existingTB ?? []);
       if (statementTotals(tbEntries).difference !== 0 || (complianceProfile.comparatives_required && statementTotals(tbEntries, true).difference !== 0)) throw new Error("Reconcile the adjusted and required comparative trial balances before requesting review.");
       if (!await saveAll()) throw new Error("Review submission stopped because source saving was not confirmed.");
@@ -384,7 +388,7 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
           onChanged={async () => { await refetchCompliance(); }}
         />
       )}
-      <div className={!maySave && currentStep.key !== "compliance" && currentStep.key !== "evidence" ? "pointer-events-none opacity-60" : undefined}>
+      <div className={!maySave && currentStep.key !== "compliance" && currentStep.key !== "evidence" && currentStep.key !== "fixed_assets" ? "pointer-events-none opacity-60" : undefined}>
       {currentStep.key === "evidence" && (
         <EvidenceControlStep
           clientId={period.client_id}
@@ -402,6 +406,7 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
       {currentStep.key === "fixed_assets" && (
         <FixedAssetScheduleStep
           data={assetData} onChange={setAssetData}
+          entries={tbEntries} onAdjustments={setTbEntries} readOnly={!maySave || saving}
           periodStart={period.period_start} periodEnd={period.period_end}
           entityType={entityType}
         />
@@ -419,7 +424,7 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
         <NotesToAccountsStep
           notes={notesData} onChange={setNotesData}
           entries={tbEntries} assets={assetData.assets}
-          entityType={entityType} periodEnd={period.period_end}
+          entityType={entityType} periodStart={period.period_start} periodEnd={period.period_end}
           clientName={clientName} standard={complianceProfile.framework === "frs105" ? "FRS 105" : "FRS 102 Section 1A"}
           monthsInPeriod={monthsInPeriod}
         />
