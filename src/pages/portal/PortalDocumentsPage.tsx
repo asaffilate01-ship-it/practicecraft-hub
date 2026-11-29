@@ -13,7 +13,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { FolderOpen, Upload, FileText, Download, Camera } from "lucide-react";
 import { toast } from "sonner";
 import { evidenceCategories, evidenceCategory, evidenceFilename, validateEvidenceBatch, type EvidenceCategory } from "@/lib/clientEvidence";
-import { OPEN_REQUEST_STATUSES, acceptsRequestCategory, requestCategoryLabel } from "@/lib/documentRequestFlow";
+import { OPEN_REQUEST_STATUSES, acceptsRequestCategory, requestCategoryLabel, linkedEvidenceCategory, safeClientDocumentPath } from "@/lib/documentRequestFlow";
 import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
 
 type Outcome = { name: string; status: "received" | "check" | "not attempted"; detail?: string };
@@ -59,6 +59,9 @@ export default function PortalDocumentsPage() {
     return () => { scopeRef.current = ""; };
   }, [scope]);
   const ready = allowed && !!clientId;
+  const readScope=ready?`${tenantId}:${clientId}:${user?.id}`:"";
+  const readScopeRef=useRef(readScope);
+  useEffect(()=>{readScopeRef.current=readScope;return()=>{readScopeRef.current="";};},[readScope]);
 
   const documents = useQuery({
     queryKey: ["portal-documents", tenantId, clientId, user?.id, ready],
@@ -164,12 +167,14 @@ export default function PortalDocumentsPage() {
   };
   const rows = (documents.isSuccess && !documents.isError ? documents.data : []).filter(d => d.filename.toLowerCase().includes(search.toLowerCase()));
   const download = async (doc: typeof rows[number]) => {
-    if (!ready || !user || !clientId || !doc.storage_path.startsWith(`${tenantId}/${clientId}/`)) { toast.error("Ask your practice to provide this document securely."); return; }
+    if (!ready || !user || !clientId || !tenantId || !safeClientDocumentPath(doc.storage_path,tenantId,clientId)) { toast.error("Ask your practice to provide this document securely."); return; }
     const identity = await supabase.auth.getUser();
     if (identity.error || identity.data.user?.id !== user.id) { toast.error("Sign in again."); return; }
-    const signed = await supabase.storage.from("client-documents").createSignedUrl(doc.storage_path, 60);
+    const fresh=await supabase.from("documents").select("storage_path").eq("tenant_id",tenantId).eq("client_id",clientId).eq("id",doc.id).single();
+    if(fresh.error||fresh.data.storage_path!==doc.storage_path||readScopeRef.current!==readScope){toast.error("Document changed or unavailable. Refresh first.");return;}
+    const signed = await supabase.storage.from("client-documents").createSignedUrl(doc.storage_path, 60,{download:true});
     if (signed.error || !signed.data?.signedUrl) { toast.error("Document unavailable."); return; }
-    if (scopeRef.current === scope && scope) window.open(signed.data.signedUrl, "_blank", "noopener,noreferrer");
+    if (readScopeRef.current === readScope && readScope) window.open(signed.data.signedUrl, "_blank", "noopener,noreferrer");
   };
 
   if (!ready) return <div className="p-4" role="status">{loading || (allowed && membership.isPending) ? "Loading your secure document workspace…" : "Document workspace unavailable."}{membership.isError && <Button variant="outline" onClick={() => void membership.refetch()}>Retry</Button>}</div>;
@@ -205,7 +210,7 @@ export default function PortalDocumentsPage() {
     </CardContent></Card>
     <Card className="workspace-panel"><CardHeader><CardTitle className="text-base">Recent documents</CardTitle><CardDescription>Latest 200 accessible records, including their recorded review status.</CardDescription></CardHeader><CardContent className="space-y-3"><Input aria-label="Search recent documents" placeholder="Search filenames" value={search} onChange={e => setSearch(e.target.value)} />
       {documents.isError ? <div role="alert">Document history unavailable. <Button variant="outline" onClick={() => void documents.refetch()}>Retry</Button></div> : documents.isPending ? <p>Loading documents…</p> : rows.length === 0 ? <div className="py-6 text-center text-sm text-muted-foreground"><FolderOpen className="mx-auto mb-2 h-6 w-6" />No matching documents visible.</div> :
-        rows.map(doc => <div key={doc.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3"><div className="flex min-w-0 flex-1 items-center gap-2"><FileText className="h-4 w-4 shrink-0 text-primary" /><div className="min-w-0"><p className="break-all text-sm font-medium">{doc.filename}</p><p className="text-xs text-muted-foreground">{evidenceCategory(doc.folder_path.startsWith("/portal/") ? doc.folder_path.split("/").pop() : doc.document_type).label} · {doc.created_at.slice(0,10)} · {(doc.size_bytes / 1024).toFixed(0)} KB</p></div></div><Badge variant="secondary">{doc.status.replace(/_/g, " ")}</Badge><Button variant="ghost" size="icon" aria-label={`Download ${doc.filename}`} onClick={() => void download(doc)}><Download className="h-4 w-4" /></Button></div>)}
+        rows.map(doc => <div key={doc.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3"><div className="flex min-w-0 flex-1 items-center gap-2"><FileText className="h-4 w-4 shrink-0 text-primary" /><div className="min-w-0"><p className="break-all text-sm font-medium">{doc.filename}</p><p className="text-xs text-muted-foreground">{(linkedEvidenceCategory(doc)?evidenceCategory(linkedEvidenceCategory(doc)).label:doc.document_type.replace(/_/g," "))} · {doc.created_at.slice(0,10)} · {(doc.size_bytes / 1024).toFixed(0)} KB</p></div></div><Badge variant="secondary">{doc.status.replace(/_/g, " ")}</Badge><Button variant="ghost" size="icon" aria-label={`Download ${doc.filename}`} onClick={() => void download(doc)}><Download className="h-4 w-4" /></Button></div>)}
     </CardContent></Card>
   </div>;
 }
