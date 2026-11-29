@@ -6,6 +6,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { usePermissions } from "@/hooks/usePermissions";
 import { retainSavedAccounts, statementTotals } from "@/lib/accountsDraftMath";
 import { assetSchedule, validateDepreciationDraft } from "@/lib/assetDepreciation";
+import { validPence } from "@/lib/taxWorkpaper";
 import { isDocumentedConfirmation } from "@/lib/accountsConfirmations";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -93,7 +94,7 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
     { key: "notes", label: "Notes" },
     ...(isLtd ? [{ key: "directors_report", label: "Directors' Report" }] : []),
     { key: "tax_comp", label: "Tax Computation" },
-    { key: "tax_form", label: "Tax Return Form" },
+    { key: "tax_form", label: "Tax Review Handoff" },
     { key: "checklist", label: "Review Checklist" },
   ];
 
@@ -252,6 +253,8 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
     try {
       if (!genericSupported) throw new Error("Use the specialist entity workspace; no generic tax return will be generated for this entity.");
       const compType = entityType === "ltd" ? "ct600" : entityType === "partnership" ? "sa800" : "sa100";
+      const fields = [compData.disallowableExpenses, compData.capitalAllowances, ...(entityType === "ltd" ? [compData.tradingLossesBf, compData.otherIncome, compData.charitableDonations] : [compData.otherEmploymentIncome, compData.propertyIncome, compData.savingsInterest, compData.dividendIncome, compData.capitalGains, compData.personalAllowance, compData.pensionContributions, compData.giftAid])];
+      if (!fields.every(validPence)) throw new Error("Correct invalid tax workpaper amounts before saving.");
       const payload = {
         tenant_id: tenantId,
         period_id: period.id,
@@ -388,7 +391,7 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
           onChanged={async () => { await refetchCompliance(); }}
         />
       )}
-      <div className={!maySave && currentStep.key !== "compliance" && currentStep.key !== "evidence" && currentStep.key !== "fixed_assets" ? "pointer-events-none opacity-60" : undefined}>
+      <div className={!maySave && currentStep.key !== "compliance" && currentStep.key !== "evidence" && currentStep.key !== "fixed_assets" && currentStep.key !== "tax_comp" && currentStep.key !== "tax_form" ? "pointer-events-none opacity-60" : undefined}>
       {currentStep.key === "evidence" && (
         <EvidenceControlStep
           clientId={period.client_id}
@@ -437,14 +440,14 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
         />
       )}
       {currentStep.key === "tax_comp" && (
-        <TaxComputationStep entries={tbEntries} entityType={entityType} compData={compData} onChange={setCompData} />
+        <TaxComputationStep entries={tbEntries} entityType={entityType} compData={compData} onChange={setCompData} periodStart={period.period_start} periodEnd={period.period_end} readOnly={!maySave || saving} />
       )}
       {currentStep.key === "tax_form" && (
         <TaxFormStep
           entries={tbEntries} entityType={entityType} compData={compData}
           formData={formData} onFormChange={setFormData}
           periodStart={period.period_start} periodEnd={period.period_end}
-          clientName={clientName} companyNumber={companyNumber} utr={utr}
+          clientName={clientName} companyNumber={companyNumber} utr={utr} readOnly={!maySave || saving}
         />
       )}
       {currentStep.key === "checklist" && (
