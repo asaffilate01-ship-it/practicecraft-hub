@@ -24,7 +24,7 @@ function csvCell(value:string|number){
   // in quoted cells, including leading whitespace and signed amounts.
   let text=String(value);
   if(/^[\s]*[=+\-@]/.test(text)||/^[\t\r\n]/.test(text))text="'"+text;
-  return '"'+text.replaceAll('"','""')+'"';
+  return '"'+text.replace(/"/g,'""')+'"';
 }
 export function buildPdfEvidenceCsv(result:PdfReviewResult,expected:PdfReviewSource,decisions:readonly (RowDecision|undefined)[],note:string){
   const checked=validatePdfPreview(result,expected);
