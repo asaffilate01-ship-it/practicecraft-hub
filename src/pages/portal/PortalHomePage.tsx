@@ -2,6 +2,7 @@ import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
+import { OPEN_REQUEST_STATUSES } from "@/lib/documentRequestFlow";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -25,7 +26,6 @@ export default function PortalHomePage() {
         .select("client_id, tenant_id, portal_role, clients(legal_name)")
         .eq("user_id", user!.id)
         .eq("status", "active")
-        .limit(1)
         .single();
       if (error) throw error;
       return data;
@@ -37,7 +37,7 @@ export default function PortalHomePage() {
   const portalUser = membership.isSuccess && !membership.isError ? membership.data : undefined;
   const clientId = portalUser?.client_id;
   const tenantId = portalUser?.tenant_id;
-  const allowed = !!user && !!clientId && !!tenantId && portalUser?.portal_role !== "employee";
+  const allowed = !!user && !!clientId && !!tenantId && ["client_admin","client_user"].includes(portalUser?.portal_role??"");
 
   // Upcoming deadlines from accounts_periods + tasks
   const deadlinesQuery = useQuery({
@@ -84,7 +84,7 @@ export default function PortalHomePage() {
         .select("id, title, due_date, status")
         .eq("tenant_id", tenantId!)
         .eq("client_id", clientId!)
-        .eq("status", "pending")
+        .in("status", OPEN_REQUEST_STATUSES)
         .order("due_date", { ascending: true })
         .limit(5);
       if (error) throw error;
@@ -116,7 +116,7 @@ export default function PortalHomePage() {
     queryFn: async () => {
       const [tasks, docs, bills] = await Promise.all([
         supabase.from("tasks").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).eq("client_id", clientId!).in("status", ["todo", "in_progress", "awaiting_client"]).not("due_date", "is", null),
-        supabase.from("document_requests").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).eq("client_id", clientId!).eq("status", "pending"),
+        supabase.from("document_requests").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).eq("client_id", clientId!).in("status", OPEN_REQUEST_STATUSES),
         supabase.from("invoices").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).eq("client_id", clientId!).in("status", ["issued", "overdue"]),
       ]);
       for (const result of [tasks, docs, bills]) if (result.error || result.count == null) throw new Error("Dashboard counts unavailable");
