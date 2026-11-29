@@ -19,6 +19,7 @@ import { FileText, Send, Calculator, CheckCircle2, Clock, AlertTriangle, PoundSt
 import { toast } from "sonner";
 import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
 import { useNavigate } from "react-router-dom";
+import { accountsWorkspaceLink } from "@/lib/bookkeepingHandoff";
 
 const statusConfig: Record<string, { label: string; variant: "default" | "secondary" | "outline" | "destructive"; icon: typeof Clock }> = {
   not_started: { label: "Not Started", variant: "outline", icon: Clock },
@@ -154,7 +155,7 @@ export default function CorporationTax() {
                       const sc = statusConfig[p.ct600_status] || statusConfig.not_started;
                       const Icon = sc.icon;
                       return (
-                        <TableRow key={p.id} className="cursor-pointer hover:bg-muted/50" onClick={() => navigate(`/accounts`)}>
+                        <TableRow key={p.id} className="cursor-pointer hover:bg-muted/50" onClick={() => navigate(accountsWorkspaceLink(p.client_id, p.id))}>
                           <TableCell className="font-medium">{client?.legal_name ?? "—"}</TableCell>
                           <TableCell className="text-muted-foreground font-mono text-xs">{client?.company_number ?? "—"}</TableCell>
                           <TableCell className="text-sm">{p.period_start} — {p.period_end}</TableCell>
@@ -172,7 +173,7 @@ export default function CorporationTax() {
                             </Badge>
                           </TableCell>
                           <TableCell>
-                            <Button variant="ghost" size="sm" className="gap-1" onClick={(e) => { e.stopPropagation(); navigate("/accounts"); }}>
+                            <Button variant="ghost" size="sm" className="gap-1" onClick={(e) => { e.stopPropagation(); navigate(accountsWorkspaceLink(p.client_id, p.id)); }}>
                               <Pencil className="w-3 h-3" /> Open <ArrowRight className="w-3 h-3" />
                             </Button>
                           </TableCell>
