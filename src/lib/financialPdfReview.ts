@@ -29,7 +29,7 @@ function csvCell(value:string|number){
 export function buildPdfEvidenceCsv(result:PdfReviewResult,expected:PdfReviewSource,decisions:readonly (RowDecision|undefined)[],note:string){
   const checked=validatePdfPreview(result,expected);
   const rows=checked.extraction.rows;
-  if(!rows.length||decisions.length!==rows.length||decisions.some(d=>d!=="matches"&&d!=="exclude")||!decisions.includes("matches")||note.trim().length<12||note.length>1000)throw new Error("Review every extracted cell, retain at least one verified cell and document the evidence check.");
+  if(!rows.length||decisions.length!==rows.length||Array.from(decisions).some(d=>d!=="matches"&&d!=="exclude")||!decisions.includes("matches")||note.trim().length<12||note.length>1000)throw new Error("Review every extracted cell, retain at least one verified cell and document the evidence check.");
   const header=["document_id","client_id","source_updated_at","source_sha256","provider","model","response_id","schema","reported_kind","period_label","currency_label","unit_label","partial_reported","page","section","row_label","column_heading","printed_amount","review_decision","review_note","workpaper_status"];
   const data=rows.map((row,i)=>[expected.documentId,expected.clientId,expected.updatedAt,checked.source.sha256,checked.provenance.provider,checked.provenance.model,checked.provenance.responseId,checked.provenance.schema,checked.extraction.kind,checked.extraction.period_label??"",checked.extraction.currency_label??"",checked.extraction.unit_label??"",String(checked.extraction.partial),row.page,row.section,row.label,row.column,row.printed_amount,decisions[i]!,note.trim(),"evidence_only_not_trial_balance"]);
   return [header,...data].map(row=>row.map(csvCell).join(",")).join("\r\n")+"\r\n";
