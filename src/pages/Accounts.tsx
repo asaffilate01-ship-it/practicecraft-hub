@@ -1,7 +1,11 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
+import { usePermissions } from "@/hooks/usePermissions";
+import { useClientContext } from "@/contexts/ClientContext";
+import { Link, useSearchParams } from "react-router-dom";
+import { validAccountingDate, londonAccountingDate } from "@/lib/bookkeepingHandoff";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -28,11 +32,19 @@ const statusVariant = (s: string) => {
 
 export default function AccountsPage() {
   const { user } = useAuth();
+  const { tenantId, userKind, loading, can } = usePermissions();
+  const allowed = !!user && !!tenantId && !loading && userKind === "staff" && can("accounts", "view");
+  const mayPrepare = allowed && can("accounts", "prepare");
+  const { selectedClientId, selectedClientName } = useClientContext();
+  const [params, setParams] = useSearchParams();
+  const requestedPeriod = params.get("period");
+  const requestedClient = params.get("client");
+  const clientFilter = selectedClientId || requestedClient || null;
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [showNewPeriod, setShowNewPeriod] = useState(false);
-  const [wizardPeriod, setWizardPeriod] = useState<any>(null);
+  const [openPeriodId, setOpenPeriodId] = useState<string | null>(requestedPeriod);
 
   const [newClientId, setNewClientId] = useState("");
   const [newPeriodStart, setNewPeriodStart] = useState("");
@@ -41,47 +53,37 @@ export default function AccountsPage() {
   const [newStandard, setNewStandard] = useState("FRS 102 Section 1A");
   const [newPeriodType, setNewPeriodType] = useState("annual");
 
-  const { data: profile } = useQuery({
-    queryKey: ["profile", user?.id],
+  const { data: periods = [], isLoading, isError, isSuccess, refetch } = useQuery({
+    queryKey: ["accounts-periods", tenantId, user?.id, clientFilter, allowed],
     queryFn: async () => {
-      const { data, error } = await supabase.from("profiles").select("tenant_id").eq("id", user!.id).single();
+      let q = supabase.from("accounts_periods").select("*, clients(legal_name, entity_type, company_number, utr)").eq("tenant_id", tenantId!);
+      if (clientFilter) q = q.eq("client_id", clientFilter);
+      const { data, error } = await q.order("filing_deadline", { ascending: true }).limit(250);
       if (error) throw error;
       return data;
     },
-    enabled: !!user,
+    enabled: allowed,
   });
 
-  const { data: periods = [], isLoading } = useQuery({
-    queryKey: ["accounts-periods", profile?.tenant_id],
+  const { data: clients = [], isError: clientsError } = useQuery({
+    queryKey: ["accounts-client-options", tenantId, user?.id, clientFilter, allowed],
     queryFn: async () => {
-      const { data, error } = await supabase
-        .from("accounts_periods")
-        .select("*, clients(legal_name, entity_type, company_number, utr)")
-        .order("filing_deadline", { ascending: true });
+      let q = supabase.from("clients").select("id, legal_name, entity_type").eq("tenant_id", tenantId!).eq("status", "active");
+      if (clientFilter) q = q.eq("id", clientFilter);
+      const { data, error } = await q.order("legal_name");
       if (error) throw error;
       return data;
     },
-    enabled: !!profile?.tenant_id,
-  });
-
-  const { data: clients = [] } = useQuery({
-    queryKey: ["clients-list", profile?.tenant_id],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("clients")
-        .select("id, legal_name, entity_type")
-        .eq("status", "active")
-        .order("legal_name");
-      if (error) throw error;
-      return data;
-    },
-    enabled: !!profile?.tenant_id,
+    enabled: allowed,
   });
 
   const createPeriod = useMutation({
     mutationFn: async () => {
+      if (!mayPrepare || !tenantId || clientsError || !clients.some(c => c.id === newClientId) || (clientFilter && clientFilter !== newClientId)) throw new Error("Choose an authorised client");
+      const date = validAccountingDate;
+      if (!date(newPeriodStart) || !date(newPeriodEnd) || newPeriodStart > newPeriodEnd || (newDeadline && (!date(newDeadline) || newDeadline < newPeriodEnd))) throw new Error("Check the period dates and recorded filing deadline");
       const { error } = await supabase.from("accounts_periods").insert({
-        tenant_id: profile!.tenant_id,
+        tenant_id: tenantId,
         client_id: newClientId,
         period_start: newPeriodStart,
         period_end: newPeriodEnd,
@@ -96,28 +98,24 @@ export default function AccountsPage() {
       setShowNewPeriod(false);
       toast.success("Accounting period created");
     },
+    onError: (error: Error) => toast.error(error.message),
   });
 
-  const updateStatus = useMutation({
-    mutationFn: async ({ id, status }: { id: string; status: string }) => {
-      const { error } = await supabase.from("accounts_periods").update({ status }).eq("id", id);
-      if (error) throw error;
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["accounts-periods"] });
-      toast.success("Status updated");
-    },
-  });
+  useEffect(() => { setOpenPeriodId(requestedPeriod); }, [requestedPeriod, clientFilter, tenantId, user?.id]);
+  const wizardPeriod = allowed && isSuccess && !isError ? periods.find(p => p.id === openPeriodId) : undefined;
+  const openWizard = (id: string, client: string) => { setOpenPeriodId(id); setParams({ period: id, client }); };
+  const closeWizard = () => { setOpenPeriodId(null); setParams(clientFilter ? { client: clientFilter } : {}); void queryClient.invalidateQueries({ queryKey: ["accounts-periods"] }); };
+  const count = (n: number) => allowed && isSuccess && !isError ? n : "—";
 
-  const now = new Date();
+  const today = londonAccountingDate();
   const openPeriods = periods.filter((p: any) => ["open", "in_progress", "review"].includes(p.status)).length;
-  const overduePeriods = periods.filter((p: any) => p.filing_deadline && new Date(p.filing_deadline) < now && !["filed", "submitted"].includes(p.status)).length;
+  const overduePeriods = periods.filter((p: any) => p.filing_deadline && p.filing_deadline < today && !["filed", "submitted"].includes(p.status)).length;
   const ct600Pending = periods.filter((p: any) => p.ct600_status === "in_progress").length;
   const saPending = periods.filter((p: any) => p.sa_status === "in_progress").length;
   const filedPeriods = periods.filter((p: any) => p.status === "filed").length;
 
-  const ctPeriods = periods.filter((p: any) => p.ct600_status !== "not_applicable");
-  const saPeriods = periods.filter((p: any) => p.sa_status !== "not_applicable");
+  const ctPeriods = periods.filter((p: any) => p.clients?.entity_type === "ltd" && p.ct600_status !== "not_applicable");
+  const saPeriods = periods.filter((p: any) => ["sole_trader", "partnership"].includes(p.clients?.entity_type) && p.sa_status !== "not_applicable");
 
   const filtered = useMemo(() => {
     return periods.filter((p: any) => {
@@ -128,14 +126,14 @@ export default function AccountsPage() {
   }, [periods, search, statusFilter]);
 
   // If wizard is open, show it full-page
+  if (!allowed) return <Card><CardContent className="p-6" role="status">{loading ? "Checking accounts permissions…" : "Accounts access unavailable."}</CardContent></Card>;
   if (wizardPeriod) {
     return (
       <AccountsProductionWizard
+        key={`${tenantId}:${user?.id}:${wizardPeriod.id}`}
         period={wizardPeriod}
-        onClose={() => {
-          setWizardPeriod(null);
-          queryClient.invalidateQueries({ queryKey: ["accounts-periods"] });
-        }}
+        initialStep={params.get("step") === "tb" ? "tb" : undefined}
+        onClose={closeWizard}
       />
     );
   }
@@ -156,7 +154,7 @@ export default function AccountsPage() {
       </TableHeader>
       <TableBody>
         {data.map((p: any) => (
-          <TableRow key={p.id} className="cursor-pointer hover:bg-muted/50" onClick={() => setWizardPeriod(p)}>
+          <TableRow key={p.id} className="cursor-pointer hover:bg-muted/50" onClick={() => openWizard(p.id, p.client_id)}>
             <TableCell>
               <div>
                 <p className="text-sm font-medium">{p.clients?.legal_name || "—"}</p>
@@ -175,12 +173,10 @@ export default function AccountsPage() {
             <TableCell><Badge variant={statusVariant(p.status)} className="text-xs capitalize">{p.status.replace("_", " ")}</Badge></TableCell>
             <TableCell>
               <div className="flex gap-1" onClick={(e) => e.stopPropagation()}>
-                <Button variant="default" size="sm" className="gap-1 text-xs" onClick={() => setWizardPeriod(p)}>
+                <Button variant="default" size="sm" className="gap-1 text-xs" onClick={() => openWizard(p.id, p.client_id)}>
                   <PlayCircle className="w-3.5 h-3.5" /> Open Wizard
                 </Button>
-                {p.status === "open" && (
-                  <Button variant="outline" size="sm" className="text-xs" onClick={() => updateStatus.mutate({ id: p.id, status: "in_progress" })}>Start</Button>
-                )}
+                <Button variant="outline" size="sm" asChild><Link to={`/review-centre?client=${p.client_id}&period=${p.id}`}>Evidence & checks</Link></Button>
               </div>
             </TableCell>
           </TableRow>
@@ -194,22 +190,25 @@ export default function AccountsPage() {
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="font-serif text-3xl font-semibold tracking-tight md:text-4xl">Accounts Production</h1>
-          <p className="text-sm text-muted-foreground">IRIS/Taxfiler-style accounts prep, CT600, SA100 & SA800 — full wizard workflow</p>
+          <p className="text-sm text-muted-foreground">Prepare accounts, trial balances, workpapers and tax drafts. Approval and filing are separate controls.</p>
         </div>
-        <Button className="min-h-11 gap-1.5 sm:min-h-9" onClick={() => setShowNewPeriod(true)}>
+        <Button className="min-h-11 gap-1.5 sm:min-h-9" disabled={!mayPrepare || clientsError} onClick={() => { setNewClientId(clientFilter ?? ""); setShowNewPeriod(true); }}>
           <Plus className="w-3.5 h-3.5" /> New Period
         </Button>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-        <KPICard title="Open Periods" value={openPeriods} change="In progress" changeType={openPeriods ? "negative" : "positive"} icon={BookOpen} iconColor="bg-primary/10" />
-        <KPICard title="Overdue" value={overduePeriods} change="Past filing deadline" changeType={overduePeriods ? "negative" : "positive"} icon={AlertTriangle} iconColor="bg-destructive/10" />
-        <KPICard title="CT600 In Progress" value={ct600Pending} change="Corporation tax" changeType="neutral" icon={Calculator} iconColor="bg-[hsl(var(--warning))]/10" />
-        <KPICard title="SA In Progress" value={saPending} change="Self Assessment" changeType="neutral" icon={Calculator} iconColor="bg-[hsl(var(--info))]/10" />
-        <KPICard title="Filed" value={filedPeriods} change="Completed" changeType="positive" icon={CheckCircle2} iconColor="bg-[hsl(var(--success))]/10" />
+      <Card><CardContent className="flex flex-wrap items-center justify-between gap-3 p-4 text-sm"><div>{clientFilter ? `Client scope: ${selectedClientName || clients[0]?.legal_name || "Selected client"}` : "Practice-wide accounting periods"}<p className="text-xs text-muted-foreground">Counts cover up to 250 visible periods, not verified filing acceptance.</p></div>{clientFilter && <Button variant="outline" asChild><Link to={`/review-centre?client=${clientFilter}`}>Review client evidence</Link></Button>}</CardContent></Card>
+      {isError && <div role="alert" className="rounded border p-3">Periods unavailable. <Button variant="outline" onClick={() => void refetch()}>Retry</Button></div>}
+      {openPeriodId && isSuccess && !isError && !wizardPeriod && <p role="alert" className="text-sm">Requested period is not visible in the current client scope. Choose an authorised period below.</p>}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">
+        <KPICard title="Open Periods" value={count(openPeriods)} change="In progress" changeType={openPeriods ? "negative" : "positive"} icon={BookOpen} iconColor="bg-primary/10" />
+        <KPICard title="Overdue" value={count(overduePeriods)} change="Past filing deadline" changeType={overduePeriods ? "negative" : "positive"} icon={AlertTriangle} iconColor="bg-destructive/10" />
+        <KPICard title="CT600 In Progress" value={count(ct600Pending)} change="Corporation tax" changeType="neutral" icon={Calculator} iconColor="bg-[hsl(var(--warning))]/10" />
+        <KPICard title="SA In Progress" value={count(saPending)} change="Self Assessment" changeType="neutral" icon={Calculator} iconColor="bg-[hsl(var(--info))]/10" />
+        <KPICard title="Legacy filed records" value={count(filedPeriods)} change="Verify receipt independently" changeType="neutral" icon={CheckCircle2} iconColor="bg-[hsl(var(--success))]/10" />
       </div>
 
-      <Tabs defaultValue="all">
+      {!isError && <Tabs defaultValue="all">
         <TabsList className="w-full justify-start overflow-x-auto rounded-xl bg-card p-1 sm:w-auto">
           <TabsTrigger value="all">All Periods ({periods.length})</TabsTrigger>
           <TabsTrigger value="ct600">Corporation Tax ({ctPeriods.length})</TabsTrigger>
@@ -278,7 +277,7 @@ export default function AccountsPage() {
             </CardContent>
           </Card>
         </TabsContent>
-      </Tabs>
+      </Tabs>}
 
       {/* New period dialog */}
       <Dialog open={showNewPeriod} onOpenChange={setShowNewPeriod}>
@@ -335,7 +334,7 @@ export default function AccountsPage() {
                 </SelectContent>
               </Select>
             </div>
-            <Button className="w-full" onClick={() => createPeriod.mutate()} disabled={!newClientId || !newPeriodStart || !newPeriodEnd}>
+            <Button className="w-full" onClick={() => createPeriod.mutate()} disabled={!mayPrepare || clientsError || createPeriod.isPending || !newClientId || !newPeriodStart || !newPeriodEnd}>
               Create Period
             </Button>
           </div>

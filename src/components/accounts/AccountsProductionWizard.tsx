@@ -51,15 +51,16 @@ function errorMessage(error: unknown) {
 type Props = {
   period: AccountsPeriod;
   onClose: () => void;
+  initialStep?: "tb";
 };
 
-export function AccountsProductionWizard({ period, onClose }: Props) {
+export function AccountsProductionWizard({ period, onClose, initialStep }: Props) {
   const { user } = useAuth();
   const { tenantId, role, userKind, can, loading: permissionsLoading } = usePermissions();
   const allowed = !!user && !!tenantId && tenantId === period.tenant_id && userKind === "staff" && !permissionsLoading && can("accounts", "view");
   const mayPrepare = allowed && can("accounts", "prepare");
   const queryClient = useQueryClient();
-  const [step, setStep] = useState(0);
+  const [step, setStep] = useState(initialStep === "tb" ? 2 : 0);
   const [tbEntries, setTbEntries] = useState<TBEntry[]>([]);
   const [compData, setCompData] = useState<TaxCompData>(defaultTaxCompData);
   const [formData, setFormData] = useState<Record<string, string>>({});
