@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect,useRef,useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
@@ -15,6 +15,8 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Plus, Search, Pencil, Trash2, Archive, ArchiveRestore } from "lucide-react";
 import { toast } from "sonner";
 import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
+import {usePermissions} from "@/hooks/usePermissions";
+import {Link} from "react-router-dom";
 
 const entityLabels: Record<string, string> = {
   ltd: "Ltd", sole_trader: "Sole Trader", partnership: "Partnership",
@@ -34,38 +36,40 @@ export default function Clients() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { user } = useAuth();
+  const {tenantId,userKind,loading,can}=usePermissions();
+  const allowed=!!tenantId&&!!user&&!loading&&userKind==="staff"&&can("clients","view");
+  const mayEdit=allowed&&can("clients","edit");
+  const scope=allowed?tenantId+":"+user?.id:"";
+  const scopeRef=useRef(scope);scopeRef.current=scope;
+  const [uncertain,setUncertain]=useState(false);
   const [search, setSearch] = useState("");
   const [showAdd, setShowAdd] = useState(false);
   const [editClient, setEditClient] = useState<any>(null);
   const [form, setForm] = useState(emptyForm);
   const [statusFilter, setStatusFilter] = useState<string>("all");
-  const [deleteConfirm, setDeleteConfirm] = useState<any>(null);
 
-  const { data: profile } = useQuery({
-    queryKey: ["profile", user?.id],
-    queryFn: async () => {
-      const { data, error } = await supabase.from("profiles").select("tenant_id").eq("id", user!.id).single();
-      if (error) throw error;
-      return data;
-    },
-    enabled: !!user,
-  });
-
-  const { data: clients = [], isLoading } = useQuery({
-    queryKey: ["clients", profile?.tenant_id],
-    queryFn: async () => {
-      const { data, error } = await supabase.from("clients").select("*").order("legal_name");
-      if (error) throw error;
-      return data;
-    },
-    enabled: !!profile?.tenant_id,
-  });
+  useEffect(()=>{setEditClient(null);setShowAdd(false);setForm(emptyForm);setUncertain(false);setSearch("");},[scope]);
+  useEffect(()=>{scopeRef.current=scope;return()=>{scopeRef.current="";};},[scope]);
+  const clientQuery=useQuery({queryKey:["clients",tenantId,user?.id,allowed],enabled:allowed,queryFn:async()=>{
+    const result=await supabase.from("clients").select("*",{count:"exact"}).eq("tenant_id",tenantId!).order("legal_name").limit(500);
+    if(result.error||result.count==null)throw new Error("Client list unavailable.");
+    return {rows:result.data,count:result.count};
+  }});
+  const clients=clientQuery.isSuccess&&!clientQuery.isError?clientQuery.data.rows:[];
+  const isLoading=clientQuery.isLoading;
+  const confirmWrite=async()=>{
+    if(!mayEdit||!tenantId||!user||uncertain||scopeRef.current!==scope)throw new Error("Client changes are unavailable.");
+    if(!form.legal_name.trim()||form.legal_name.trim().length>240)throw new Error("Enter a valid legal name.");
+    const auth=await supabase.auth.getUser();
+    if(auth.error||auth.data.user?.id!==user.id||scopeRef.current!==scope)throw new Error("Session changed.");
+  };
+  const refresh=()=>{for(const key of ["clients","client","clients-selector","selected-client-label","client-workspace-bar","global-practice-search"])void queryClient.invalidateQueries({queryKey:[key]});};
 
   const addClient = useMutation({
     mutationFn: async () => {
-      if (!profile?.tenant_id) throw new Error("No tenant");
-      const { error } = await supabase.from("clients").insert({
-        tenant_id: profile.tenant_id,
+      await confirmWrite();
+      const {data,error} = await supabase.from("clients").insert({
+        tenant_id: tenantId!,
         legal_name: form.legal_name.trim(),
         trading_name: form.trading_name.trim() || null,
         entity_type: form.entity_type as any,
@@ -78,11 +82,11 @@ export default function Clients() {
         nino: form.nino.trim() || null,
         paye_reference: form.paye_reference.trim() || null,
         charity_number: form.charity_number.trim() || null,
-      });
-      if (error) throw error;
+      }).select("id").single();
+      if(error||!data){setUncertain(true);throw new Error("Client creation could not be confirmed; reconcile the list before retrying.");}
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["clients"] });
+      refresh();
       setShowAdd(false);
       setForm(emptyForm);
       toast.success("Client added");
@@ -92,8 +96,9 @@ export default function Clients() {
 
   const updateClient = useMutation({
     mutationFn: async () => {
-      if (!editClient) return;
-      const { error } = await supabase.from("clients").update({
+      await confirmWrite();
+      if(!editClient||!clients.some(c=>c.id===editClient.id&&c.updated_at===editClient.updated_at))throw new Error("Client record changed; reopen it.");
+      const {data,error} = await supabase.from("clients").update({
         legal_name: form.legal_name.trim(),
         trading_name: form.trading_name.trim() || null,
         entity_type: form.entity_type as any,
@@ -106,11 +111,11 @@ export default function Clients() {
         nino: form.nino.trim() || null,
         paye_reference: form.paye_reference.trim() || null,
         charity_number: form.charity_number.trim() || null,
-      }).eq("id", editClient.id);
-      if (error) throw error;
+      }).eq("tenant_id",tenantId!).eq("id",editClient.id).eq("updated_at",editClient.updated_at).select("id").single();
+      if(error||!data){setUncertain(true);throw new Error("Client update could not be confirmed; reconcile the list before retrying.");}
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["clients"] });
+      refresh();
       setEditClient(null);
       setForm(emptyForm);
       toast.success("Client updated");
@@ -118,30 +123,21 @@ export default function Clients() {
     onError: (e) => toast.error(e.message),
   });
 
-  const deleteClient = useMutation({
-    mutationFn: async (id: string) => {
-      const { error } = await supabase.from("clients").delete().eq("id", id);
-      if (error) throw error;
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["clients"] });
-      setEditClient(null);
-      setDeleteConfirm(null);
-      toast.success("Client deleted");
-    },
-    onError: (e) => toast.error(e.message),
-  });
-
   const archiveClient = useMutation({
     mutationFn: async ({ id, archive }: { id: string; archive: boolean }) => {
+      if(!mayEdit||uncertain||scopeRef.current!==scope||!tenantId||!user)throw new Error("Client status changes are unavailable.");
+      const record=clients.find(c=>c.id===id);
+      if(!record)throw new Error("Client record unavailable.");
+      const auth=await supabase.auth.getUser();
+      if(auth.error||auth.data.user?.id!==user.id||scopeRef.current!==scope)throw new Error("Session changed.");
       const updates: any = { status: archive ? "ceased" : "active" };
       if (archive) updates.archived_at = new Date().toISOString();
       else updates.archived_at = null;
-      const { error } = await supabase.from("clients").update(updates).eq("id", id);
-      if (error) throw error;
+      const {data,error}=await supabase.from("clients").update(updates).eq("tenant_id",tenantId).eq("id",id).eq("updated_at",record.updated_at).select("id").single();
+      if(error||!data){setUncertain(true);throw new Error("Status change could not be confirmed; reconcile the current record.");}
     },
     onSuccess: (_, { archive }) => {
-      queryClient.invalidateQueries({ queryKey: ["clients"] });
+      refresh();
       toast.success(archive ? "Client archived" : "Client restored");
     },
     onError: (e) => toast.error(e.message),
@@ -149,6 +145,7 @@ export default function Clients() {
 
   const openEdit = (client: any, e: React.MouseEvent) => {
     e.stopPropagation();
+    if(!mayEdit||uncertain)return;
     setForm({
       legal_name: client.legal_name || "",
       trading_name: client.trading_name || "",
@@ -174,9 +171,9 @@ export default function Clients() {
     return matchSearch && matchStatus;
   });
 
-  const ClientFormFields = () => (
+  const renderClientFormFields = () => (
     <div className="space-y-4 max-h-[60vh] overflow-y-auto pr-1">
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="space-y-2">
           <Label>Legal Name *</Label>
           <Input value={form.legal_name} onChange={(e) => setForm({ ...form, legal_name: e.target.value })} placeholder="ACME Ltd" />
@@ -186,7 +183,7 @@ export default function Clients() {
           <Input value={form.trading_name} onChange={(e) => setForm({ ...form, trading_name: e.target.value })} placeholder="ACME" />
         </div>
       </div>
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="space-y-2">
           <Label>Entity Type</Label>
           <Select value={form.entity_type} onValueChange={(v) => setForm({ ...form, entity_type: v })}>
@@ -209,7 +206,7 @@ export default function Clients() {
           </Select>
         </div>
       </div>
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="space-y-2">
           <Label>Email</Label>
           <Input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="info@acme.co.uk" />
@@ -219,7 +216,7 @@ export default function Clients() {
           <Input value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} placeholder="020 1234 5678" />
         </div>
       </div>
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="space-y-2">
           <Label>Company Number</Label>
           <Input value={form.company_number} onChange={(e) => setForm({ ...form, company_number: e.target.value })} placeholder="12345678" />
@@ -229,7 +226,7 @@ export default function Clients() {
           <Input value={form.vat_number} onChange={(e) => setForm({ ...form, vat_number: e.target.value })} placeholder="GB123456789" />
         </div>
       </div>
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="space-y-2">
           <Label>UTR</Label>
           <Input value={form.utr} onChange={(e) => setForm({ ...form, utr: e.target.value })} placeholder="1234567890" />
@@ -239,7 +236,7 @@ export default function Clients() {
           <Input value={form.nino} onChange={(e) => setForm({ ...form, nino: e.target.value })} placeholder="AB123456C" />
         </div>
       </div>
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="space-y-2">
           <Label>PAYE Reference</Label>
           <Input value={form.paye_reference} onChange={(e) => setForm({ ...form, paye_reference: e.target.value })} placeholder="123/AB456" />
@@ -252,16 +249,19 @@ export default function Clients() {
     </div>
   );
 
+  if(!allowed)return <p role="status">{loading?"Checking client access…":"Client workspace access unavailable."}</p>;
   return (
     <div className="space-y-6">
-      <WorkspacePageHeader eyebrow="Single client record" title="Clients" description="Manage the practice portfolio, ownership, services and compliance work from one client record." actions={<Button className="gap-2" onClick={() => { setForm(emptyForm); setShowAdd(true); }}>
+      <WorkspacePageHeader eyebrow="Single client record" title="Clients" description="Manage the practice portfolio, ownership, services and compliance work from one client record." actions={<Button disabled={!mayEdit||uncertain} className="gap-2" onClick={() => { setForm(emptyForm); setShowAdd(true); }}>
           <Plus className="w-4 h-4" /> Add Client
         </Button>} />
 
+      {uncertain&&<p role="alert" className="text-sm text-destructive">A save was not confirmed. Refresh and reconcile the record before reopening.</p>}
+      <p className="text-xs text-muted-foreground">Client history is retained. Use archive rather than permanent deletion; the visible list is limited to the first 500 accessible clients.</p>
       <Card>
         <CardHeader className="pb-3">
-          <div className="flex items-center gap-3">
-            <div className="relative flex-1 max-w-sm">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="relative flex-1 min-w-[12rem] max-w-sm">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
               <Input placeholder="Search clients..." className="pl-9" value={search} onChange={(e) => setSearch(e.target.value)} />
             </div>
@@ -278,14 +278,14 @@ export default function Clients() {
           </div>
         </CardHeader>
         <CardContent>
-          {isLoading ? (
+          {clientQuery.isError ? <div role="alert">Client records unavailable. <Button variant="outline" onClick={()=>void clientQuery.refetch()}>Retry</Button></div> : isLoading ? (
             <div className="py-12 text-center text-muted-foreground">Loading...</div>
           ) : filtered.length === 0 ? (
             <div className="py-12 text-center text-muted-foreground">
               {clients.length === 0 ? "No clients yet. Add your first client to get started." : "No clients match your filters."}
             </div>
           ) : (
-            <Table>
+            <><p className="mb-3 text-xs text-muted-foreground">Showing {filtered.length} of {clientQuery.data?.count??"—"} accessible records (local filters on the loaded list).</p><div className="overflow-x-auto"><Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>Client Name</TableHead>
@@ -301,7 +301,7 @@ export default function Clients() {
                   <TableRow key={c.id} className="cursor-pointer hover:bg-muted/50" onClick={() => navigate(`/clients/${c.id}`)}>
                     <TableCell>
                       <div>
-                        <span className="font-medium">{c.legal_name}</span>
+                        <Link to={"/clients/"+c.id} className="font-medium underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-ring">{c.legal_name}</Link>
                         {c.trading_name && <span className="text-xs text-muted-foreground ml-2">t/a {c.trading_name}</span>}
                       </div>
                     </TableCell>
@@ -311,33 +311,31 @@ export default function Clients() {
                     <TableCell className="text-sm text-muted-foreground">{c.email || "—"}</TableCell>
                     <TableCell>
                       <div className="flex gap-0.5">
-                        <Button variant="ghost" size="icon" className="h-7 w-7" onClick={(e) => openEdit(c, e)} title="Edit">
+                        <Button variant="ghost" size="icon" disabled={!mayEdit||uncertain} className="h-11 w-11" onClick={(e) => openEdit(c, e)} aria-label="Edit client">
                           <Pencil className="w-3.5 h-3.5" />
                         </Button>
-                        <Button variant="ghost" size="icon" className="h-7 w-7" onClick={(e) => { e.stopPropagation(); archiveClient.mutate({ id: c.id, archive: c.status !== "ceased" }); }} title={c.status === "ceased" ? "Restore" : "Archive"}>
+                        <Button variant="ghost" size="icon" disabled={!mayEdit||uncertain||archiveClient.isPending} className="h-11 w-11" onClick={(e) => { e.stopPropagation(); if(window.confirm((c.status==="ceased"?"Restore ":"Archive ")+c.legal_name+"?"))archiveClient.mutate({ id: c.id, archive: c.status !== "ceased" }); }} aria-label={c.status === "ceased" ? "Restore client" : "Archive client"}>
                           {c.status === "ceased" ? <ArchiveRestore className="w-3.5 h-3.5" /> : <Archive className="w-3.5 h-3.5" />}
                         </Button>
-                        <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive hover:text-destructive" onClick={(e) => { e.stopPropagation(); setDeleteConfirm(c); }} title="Delete">
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </Button>
+
                       </div>
                     </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
-            </Table>
+            </Table></div></>
           )}
         </CardContent>
       </Card>
 
       {/* Add Client Dialog */}
-      <Dialog open={showAdd} onOpenChange={setShowAdd}>
+      <Dialog open={showAdd&&mayEdit} onOpenChange={setShowAdd}>
         <DialogContent className="max-w-lg">
           <DialogHeader><DialogTitle>Add New Client</DialogTitle></DialogHeader>
-          <ClientFormFields />
+          {renderClientFormFields()}
           <DialogFooter>
             <Button variant="outline" onClick={() => setShowAdd(false)}>Cancel</Button>
-            <Button onClick={() => addClient.mutate()} disabled={!form.legal_name.trim() || addClient.isPending}>
+            <Button onClick={() => addClient.mutate()} disabled={!mayEdit||uncertain||!form.legal_name.trim() || addClient.isPending}>
               {addClient.isPending ? "Adding..." : "Add Client"}
             </Button>
           </DialogFooter>
@@ -345,38 +343,21 @@ export default function Clients() {
       </Dialog>
 
       {/* Edit Client Dialog */}
-      <Dialog open={!!editClient} onOpenChange={(open) => { if (!open) { setEditClient(null); setForm(emptyForm); } }}>
+      <Dialog open={!!editClient&&mayEdit} onOpenChange={(open) => { if (!open) { setEditClient(null); setForm(emptyForm); } }}>
         <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle>Edit Client</DialogTitle>
           </DialogHeader>
-          <ClientFormFields />
+          {renderClientFormFields()}
           <DialogFooter>
             <Button variant="outline" onClick={() => { setEditClient(null); setForm(emptyForm); }}>Cancel</Button>
-            <Button onClick={() => updateClient.mutate()} disabled={!form.legal_name.trim() || updateClient.isPending}>
+            <Button onClick={() => updateClient.mutate()} disabled={!mayEdit||uncertain||!form.legal_name.trim() || updateClient.isPending}>
               {updateClient.isPending ? "Saving..." : "Save Changes"}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      {/* Delete Confirmation */}
-      <AlertDialog open={!!deleteConfirm} onOpenChange={(open) => { if (!open) setDeleteConfirm(null); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete {deleteConfirm?.legal_name}?</AlertDialogTitle>
-            <AlertDialogDescription>
-              This will permanently delete this client and all associated data. This action cannot be undone. Consider archiving instead.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" onClick={() => deleteClient.mutate(deleteConfirm?.id)}>
-              Delete permanently
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </div>
   );
 }
