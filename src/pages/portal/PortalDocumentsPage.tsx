@@ -13,6 +13,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { FolderOpen, Upload, FileText, Download, Camera } from "lucide-react";
 import { toast } from "sonner";
 import { evidenceCategories, evidenceCategory, evidenceFilename, validateEvidenceBatch, type EvidenceCategory } from "@/lib/clientEvidence";
+import { OPEN_REQUEST_STATUSES, acceptsRequestCategory, requestCategoryLabel } from "@/lib/documentRequestFlow";
 import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
 
 type Outcome = { name: string; status: "received" | "check" | "not attempted"; detail?: string };
@@ -75,13 +76,15 @@ export default function PortalDocumentsPage() {
     enabled: ready,
     queryFn: async () => {
       const { data, error } = await supabase.from("document_requests").select("id, title, description, due_date, document_types")
-        .eq("tenant_id", tenantId!).eq("client_id", clientId!).eq("status", "pending").order("due_date", { ascending: true }).limit(100);
+        .eq("tenant_id", tenantId!).eq("client_id", clientId!).in("status", OPEN_REQUEST_STATUSES).order("due_date", { ascending: true }).limit(100);
       if (error) throw error;
       return data;
     },
   });
   const visibleRequests = requests.isSuccess && !requests.isError ? requests.data : [];
   const validRequest = requestId === "none" || visibleRequests.some(r => r.id === requestId);
+  const selectedRequest = visibleRequests.find(r=>r.id===requestId);
+  const validCategory = requestId === "none" || (!!selectedRequest && acceptsRequestCategory(selectedRequest.document_types,category));
   const chooseFiles = (incoming: FileList | null) => {
     if (busy || sending.current || reconcile) return;
     const selected = Array.from(incoming ?? []);
@@ -96,11 +99,11 @@ export default function PortalDocumentsPage() {
     }
   };
   const refresh = async () => {
-    await Promise.all([qc.invalidateQueries({ queryKey: ["portal-documents"] }), qc.invalidateQueries({ queryKey: ["portal-home-totals"] }), qc.invalidateQueries({ queryKey: ["portal-evidence-requests"] })]);
+    await Promise.all([qc.invalidateQueries({ queryKey: ["portal-documents"] }), qc.invalidateQueries({ queryKey: ["portal-home-totals"] }), qc.invalidateQueries({ queryKey: ["home-portal-doc-requests"] }), qc.invalidateQueries({ queryKey: ["portal-evidence-requests"] })]);
   };
 
   const upload = async () => {
-    if (!scope || scopeRef.current !== scope || !mayUpload || !validRequest || reconcile || sending.current || !files.length || !clientId || !user || !tenantId) return;
+    if (!scope || scopeRef.current !== scope || !mayUpload || !validRequest || !validCategory || reconcile || sending.current || !files.length || !clientId || !user || !tenantId) return;
     let batch: ReturnType<typeof validateEvidenceBatch>;
     try { batch = validateEvidenceBatch(files); } catch (error) { toast.error((error as Error).message); return; }
     sending.current = true;
@@ -116,9 +119,9 @@ export default function PortalDocumentsPage() {
       if (active.error || !active.data) throw new Error("Your client access could not be confirmed.");
       const chosen = evidenceCategory(category);
       if (requestId !== "none") {
-        const request = await supabase.from("document_requests").select("id, document_types").eq("tenant_id", tenantId).eq("client_id", clientId).eq("id", requestId).eq("status", "pending").single();
+        const request = await supabase.from("document_requests").select("id, document_types").eq("tenant_id", tenantId).eq("client_id", clientId).eq("id", requestId).in("status", OPEN_REQUEST_STATUSES).single();
         if (request.error || !request.data) throw new Error("The request is no longer available. Refresh before uploading.");
-        if (request.data.document_types.length && !request.data.document_types.includes(chosen.type) && !request.data.document_types.includes(chosen.id)) throw new Error("Choose a document category accepted by this request.");
+        if (!acceptsRequestCategory(request.data.document_types, chosen.id)) throw new Error("Choose a document category accepted by this request.");
       }
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
@@ -180,6 +183,8 @@ export default function PortalDocumentsPage() {
             className={`min-h-16 rounded-lg border p-3 text-left focus-visible:ring-2 focus-visible:ring-ring ${category === item.id ? "border-primary bg-primary/5" : "hover:bg-muted/40"}`}><span className="block text-sm font-semibold">{item.label}</span><span className="block text-xs text-muted-foreground">{item.hint}</span></button>)}</div>
           <div className="space-y-2"><Label htmlFor="evidence-request">Link an outstanding request (optional)</Label><Select value={requestId} onValueChange={setRequestId} disabled={busy || reconcile || !mayUpload}><SelectTrigger id="evidence-request"><SelectValue placeholder="Choose a request" /></SelectTrigger><SelectContent><SelectItem value="none">General upload</SelectItem>{visibleRequests.map(r => <SelectItem key={r.id} value={r.id}>{r.title}</SelectItem>)}</SelectContent></Select>
             {!validRequest && <p role="alert" className="text-sm text-destructive">Request unavailable. Choose General upload or an active request.</p>}
+            {selectedRequest && <p className="text-xs text-muted-foreground">Requested: {selectedRequest.document_types.map(requestCategoryLabel).join(", ")||"Any evidence requested by your practice"}</p>}
+            {validRequest&&!validCategory&&<p role="alert" className="text-sm text-destructive">Select a requested category, or ask your practice to clarify an unmapped requirement.</p>}
           </div>
         </CardContent></Card>
       <Card className="workspace-panel"><CardHeader><CardTitle className="text-base">2. Add your files</CardTitle><CardDescription>Up to 10 files, 20 MB each. PDF, JPG, PNG, WebP, CSV, Excel and Word.</CardDescription></CardHeader>
@@ -191,12 +196,12 @@ export default function PortalDocumentsPage() {
           {files.length > 0 && <div className="space-y-2 text-sm">{files.map((file, i) => <div key={i} className="break-all rounded border p-2">{file.name}</div>)}</div>}
           {outcomes.length > 0 && <div role="status" className="space-y-2 text-sm">{outcomes.map((outcome,i) => <div key={i} className="rounded border p-2"><div className="break-all">{outcome.name}</div><Badge variant={outcome.status === "check" ? "destructive" : "secondary"}>{outcome.status}</Badge>{outcome.detail && <p className="text-xs text-muted-foreground">{outcome.detail}</p>}</div>)}</div>}
           {reconcile && <p role="alert" className="text-sm text-destructive">An upload was not confirmed. Check the received list and contact your practice before resending. Refresh the workspace only after reconciliation.</p>}
-          <Button className="min-h-11 w-full gap-2" disabled={busy || reconcile || !mayUpload || !validRequest || files.length === 0} onClick={() => void upload()}><Upload className="h-4 w-4" />{busy ? "Sending documents…" : `Send ${files.length || ""} documents`}</Button>
+          <Button className="min-h-11 w-full gap-2" disabled={busy || reconcile || !mayUpload || !validRequest || !validCategory || files.length === 0} onClick={() => void upload()}><Upload className="h-4 w-4" />{busy ? "Sending documents…" : `Send ${files.length || ""} documents`}</Button>
           <p className="text-xs text-muted-foreground">Your files are evidence, not accounting entries. Requests are not automatically marked complete.</p>
         </CardContent></Card>
     </div>
     <Card className="workspace-panel"><CardHeader><CardTitle className="text-base">Outstanding requests</CardTitle><CardDescription>What your accountant still needs. Up to 100 visible requests.</CardDescription></CardHeader><CardContent className="space-y-2">
-      {requests.isError ? <div role="alert">Requests unavailable. <Button variant="outline" onClick={() => void requests.refetch()}>Retry</Button></div> : requests.isPending ? <p>Loading requests…</p> : !visibleRequests.length ? <p className="text-sm text-muted-foreground">No pending requests visible.</p> : visibleRequests.map(r => <div key={r.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3"><div className="min-w-0"><p className="font-medium text-sm">{r.title}</p><p className="text-xs text-muted-foreground">{r.due_date ? `Due ${r.due_date}` : "No recorded deadline"}{r.description ? ` · ${r.description}` : ""}</p></div><Button variant="outline" disabled={!mayUpload || busy || reconcile} onClick={() => { setRequestId(r.id); document.getElementById("evidence-files")?.focus(); }}>Attach evidence</Button></div>)}
+      {requests.isError ? <div role="alert">Requests unavailable. <Button variant="outline" onClick={() => void requests.refetch()}>Retry</Button></div> : requests.isPending ? <p>Loading requests…</p> : !visibleRequests.length ? <p className="text-sm text-muted-foreground">No outstanding requests visible.</p> : visibleRequests.map(r => <div key={r.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3"><div className="min-w-0"><p className="font-medium text-sm">{r.title}</p><p className="text-xs text-muted-foreground">{r.due_date ? `Due ${r.due_date}` : "No recorded deadline"}{r.description ? ` · ${r.description}` : ""}</p></div><Button variant="outline" disabled={!mayUpload || busy || reconcile} onClick={() => { setRequestId(r.id); document.getElementById("evidence-files")?.focus(); }}>Attach evidence</Button></div>)}
     </CardContent></Card>
     <Card className="workspace-panel"><CardHeader><CardTitle className="text-base">Recent documents</CardTitle><CardDescription>Latest 200 accessible records, including their recorded review status.</CardDescription></CardHeader><CardContent className="space-y-3"><Input aria-label="Search recent documents" placeholder="Search filenames" value={search} onChange={e => setSearch(e.target.value)} />
       {documents.isError ? <div role="alert">Document history unavailable. <Button variant="outline" onClick={() => void documents.refetch()}>Retry</Button></div> : documents.isPending ? <p>Loading documents…</p> : rows.length === 0 ? <div className="py-6 text-center text-sm text-muted-foreground"><FolderOpen className="mx-auto mb-2 h-6 w-6" />No matching documents visible.</div> :
