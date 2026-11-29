@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
@@ -6,6 +6,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { useClientContext } from "@/contexts/ClientContext";
 import { usePermissions } from "@/hooks/usePermissions";
 import { buildReceiptPostingPreview, reviewNoteIsValid, type ReceiptDraft } from "@/lib/receiptReview";
+import { safeClientDocumentPath } from "@/lib/documentRequestFlow";
 import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -22,14 +23,14 @@ const money = (pence: number | null | undefined) =>
 
 export default function ReceiptReviewQueue() {
   const { user } = useAuth();
-  const { tenantId, can, loading: roleLoading } = usePermissions();
+  const { tenantId, can, userKind, loading: roleLoading } = usePermissions();
   const { selectedClientId } = useClientContext();
   const [searchParams, setSearchParams] = useSearchParams();
   const clientFilter = selectedClientId || searchParams.get("client") || null;
   const documentFilter = searchParams.get("document") || "";
   const queryClient = useQueryClient();
-  const canView = !!tenantId && !!user && !roleLoading && can("ledger", "view") && can("ocr", "view");
-  const canApprove = canView && can("ledger", "edit") && can("ocr", "approve");
+  const canView = !!tenantId && !!user && userKind === "staff" && !roleLoading && can("ledger", "view") && can("ocr", "view");
+  const canApprove = canView && can("documents", "view") && can("ledger", "edit") && can("ocr", "approve");
   const [expenseId, setExpenseId] = useState("");
   const [bankId, setBankId] = useState("");
   const [note, setNote] = useState("");
@@ -37,7 +38,7 @@ export default function ReceiptReviewQueue() {
   const [search, setSearch] = useState("");
 
   const receiptsQ = useQuery({
-    queryKey: ["receipt-review-extractions", tenantId, user?.id, clientFilter],
+    queryKey: ["receipt-review-extractions", tenantId, user?.id, clientFilter, documentFilter, canView],
     enabled: canView,
     queryFn: async () => {
       let query = supabase.from("receipt_extractions")
@@ -46,10 +47,18 @@ export default function ReceiptReviewQueue() {
       if (clientFilter) query = query.eq("client_id", clientFilter);
       const { data, error } = await query;
       if (error) throw error;
-      return (data ?? []).filter(row => !!row.client_id);
+      const rows=(data ?? []).filter(row => !!row.client_id);
+      if(documentFilter){
+        let direct=supabase.from("receipt_extractions").select("id,tenant_id,client_id,document_id,supplier_name,receipt_date,currency,total_gross_pence,total_net_pence,total_vat_pence,confidence,created_at").eq("tenant_id",tenantId!).eq("document_id",documentFilter);
+        if(clientFilter)direct=direct.eq("client_id",clientFilter);
+        const exact=await direct.maybeSingle();
+        if(exact.error)throw exact.error;
+        if(exact.data?.client_id)return [exact.data,...rows.filter(row=>row.document_id!==documentFilter)];
+      }
+      return rows;
     },
   });
-  const ids = (receiptsQ.data ?? []).map(item => item.document_id);
+  const ids = canView&&receiptsQ.isSuccess&&!receiptsQ.isError ? (receiptsQ.data ?? []).map(item => item.document_id) : [];
   const documentsQ = useQuery({
     queryKey: ["receipt-review-documents", tenantId, user?.id, clientFilter, ids.join(",")],
     enabled: canView && ids.length > 0,
@@ -110,7 +119,11 @@ export default function ReceiptReviewQueue() {
     (docMap.get(row.document_id)?.filename || "").toLowerCase().includes(search.trim().toLowerCase()));
   const selectedClientMismatch = receipt && clientFilter && receipt.client_id !== clientFilter;
   const hasError = receiptsQ.isError || reviewsQ.isError || documentsQ.isError || accountsQ.isError;
-  const isLoading = receiptsQ.isLoading || reviewsQ.isLoading || accountsQ.isLoading;
+  const isLoading = receiptsQ.isLoading || reviewsQ.isLoading || accountsQ.isLoading || documentsQ.isLoading;
+  const reviewScope=JSON.stringify([tenantId,user?.id,clientFilter,documentFilter,receipt,selectedDoc,posted,accounts,canApprove]);
+  const currentScope=useRef(reviewScope);currentScope.current=reviewScope;
+  useEffect(()=>{setExpenseId("");setBankId("");setNote("");setChecked(false);},[reviewScope]);
+  useEffect(()=>()=>{currentScope.current="";},[]);
 
   const selectReceipt = (docId: string, clientId: string) => {
     const next = new URLSearchParams();
@@ -125,17 +138,22 @@ export default function ReceiptReviewQueue() {
 
   const openEvidence = async () => {
     if (!selectedDoc || !can("documents", "view") || !tenantId ||
-        selectedDoc.tenant_id !== tenantId || selectedDoc.client_id !== receipt?.client_id)
+        selectedDoc.tenant_id !== tenantId || !selectedDoc.client_id || selectedDoc.client_id !== receipt?.client_id || !safeClientDocumentPath(selectedDoc.storage_path,tenantId,selectedDoc.client_id))
       return toast.error("The receipt document is not available to this reviewer");
+    if(hasError||isLoading||!user||currentScope.current!==reviewScope)return toast.error("Refresh the authorised source record.");
+    const identity=await supabase.auth.getUser();
+    if(identity.error||identity.data.user?.id!==user.id||currentScope.current!==reviewScope)return toast.error("Session changed.");
+    const fresh=await supabase.from("documents").select("storage_path").eq("tenant_id",tenantId).eq("client_id",selectedDoc.client_id).eq("id",selectedDoc.id).single();
+    if(fresh.error||fresh.data.storage_path!==selectedDoc.storage_path)return toast.error("Source changed. Refresh the queue.");
     const { data, error } = await supabase.storage.from("client-documents")
-      .createSignedUrl(selectedDoc.storage_path, 90);
+      .createSignedUrl(selectedDoc.storage_path, 60,{download:true});
     if (error || !data?.signedUrl) return toast.error("Could not open the authorised source document");
-    window.open(data.signedUrl, "_blank", "noopener,noreferrer");
+    if(currentScope.current===reviewScope)window.open(data.signedUrl, "_blank", "noopener,noreferrer");
   };
 
   const post = useMutation({
     mutationFn: async () => {
-      if (!canApprove || !tenantId || !user) throw new Error("Receipt posting is not authorised");
+      if (!canApprove || !tenantId || !user || hasError || isLoading || currentScope.current!==reviewScope) throw new Error("Receipt posting is not authorised");
       if (!receipt || !selectedDoc || selectedClientMismatch || posted)
         throw new Error("Select an unposted receipt for this client");
       if (receipt.tenant_id !== tenantId || selectedDoc.tenant_id !== tenantId ||
@@ -143,6 +161,8 @@ export default function ReceiptReviewQueue() {
         throw new Error("Receipt source does not match this authorised practice and client");
       if (!reviewNoteIsValid(note) || !checked)
         throw new Error("Enter a review note and confirm you checked the source and VAT treatment");
+      const identity=await supabase.auth.getUser();
+      if(identity.error||identity.data.user?.id!==user.id||currentScope.current!==reviewScope)throw new Error("Review scope changed; reconfirm the current source.");
       // The preview is advisory: the database checks ALL facts again under a
       // tenant/role-authorised transaction and is the only writer of journals.
       buildReceiptPostingPreview(receipt as ReceiptDraft, expenseId, bankId, accounts);
@@ -170,7 +190,7 @@ export default function ReceiptReviewQueue() {
       <WorkspacePageHeader eyebrow="Controlled bookkeeping" title="Receipt review queue" icon={FileSearch}
         description="Review source evidence and AI-extracted totals before any journal posting. AI never approves a receipt." />
       <div className="rounded-xl border bg-muted/35 p-4 text-sm text-muted-foreground">
-        Reviewed receipts only. This view lists the latest 100 extracted receipts and is not an all-time audit report.
+        Reviewed receipts only. This view lists the latest 100 extracted receipts plus an explicitly requested document, and is not an all-time audit report.
         VAT recovery and expense classification require independent accountant judgement.
       </div>
       {!canView && !roleLoading && <div role="alert" className="rounded-xl border p-5 text-sm">
@@ -301,10 +321,10 @@ export default function ReceiptReviewQueue() {
                         <span>I independently checked the source and approve this accounting treatment. I understand posting creates a journal.</span>
                       </label>
                       {!canApprove && <p className="text-xs text-muted-foreground">
-                        Posting requires ledger.edit and ocr.approve. Viewing a draft does not grant posting rights.
+                        Posting requires documents.view, ledger.edit and ocr.approve. Viewing a draft does not grant posting rights.
                       </p>}
                       <Button className="w-full" disabled={!canApprove || !checked || !reviewNoteIsValid(note) ||
-                          !preview?.data || post.isPending || hasError || !selectedDoc || !receipt}
+                          !preview?.data || post.isPending || hasError || isLoading || !selectedDoc || !receipt}
                         onClick={() => post.mutate()}>
                         <ShieldCheck className="mr-2 h-4 w-4" /> {post.isPending ? "Posting reviewed receipt…" : "Approve and post journal"}
                       </Button>
