@@ -22,6 +22,7 @@ import {
   type AccountsRoundingBasis,
 } from "@/lib/accountsCompliance";
 import type { TBEntry } from "./TrialBalanceStep";
+import { exactConfirmationCoverage, isEditableReviewStatus, reviewNote } from "@/lib/accountsReviewIntegrity";
 
 type Props = {
   periodId: string;
@@ -60,6 +61,7 @@ export function AccountsComplianceStep({
   const queryClient = useQueryClient();
   const [form, setForm] = useState(value);
   const [busy, setBusy] = useState(false);
+  const [uncertain,setUncertain]=useState(false);
   const [reviewStatement, setReviewStatement] = useState("");
   const [reopenReason, setReopenReason] = useState("");
 
@@ -71,22 +73,26 @@ export function AccountsComplianceStep({
   );
   const passedCount = checks.filter((check) => check.passed).length;
   const isLocked = form.status === "locked";
-  const canEdit = canPrepare && !isLocked && form.status !== "prepared";
+  const canEdit = canPrepare && !uncertain && isEditableReviewStatus(form.status);
+  const dirty=JSON.stringify(form)!==JSON.stringify(value);
   const isPreparer = form.prepared_by_user_id === currentUserId;
 
-  const { data: events = [] } = useQuery({
-    queryKey: ["accounts-compliance-events", periodId],
+  const eventsQ = useQuery({
+    queryKey: ["accounts-compliance-events", periodId,value.tenant_id,currentUserId],
+    enabled:!!value.tenant_id&&!!currentUserId&&!!periodId,
     queryFn: async () => {
       const { data, error } = await supabase
         .from("accounts_compliance_events")
         .select("id, event_type, reason, created_at, actor_user_id")
-        .eq("period_id", periodId)
-        .order("created_at", { ascending: false });
+        .eq("period_id", periodId).eq("tenant_id",value.tenant_id)
+        .order("created_at", { ascending: false }).limit(50);
       if (error) throw error;
       return data;
     },
   });
 
+  const events=eventsQ.isSuccess&&!eventsQ.isError?eventsQ.data:[];
+  const confirmIdentity=async()=>{const identity=await supabase.auth.getUser();if(identity.error||identity.data.user?.id!==currentUserId)throw new Error("Session changed; reopen the accounting period.");};
   const refresh = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["accounts-compliance", periodId] }),
@@ -97,9 +103,12 @@ export function AccountsComplianceStep({
   };
 
   const save = async (): Promise<boolean> => {
-    if (!canEdit) return false;
+    if (!canEdit||busy) return false;
     setBusy(true);
     try {
+      await confirmIdentity();
+      const fresh=await supabase.from("accounts_compliance_profiles").select("id,status,updated_at").eq("tenant_id",form.tenant_id).eq("period_id",periodId).maybeSingle();
+      if(fresh.error||((fresh.data?.id??null)!==(form.id??null))||(fresh.data&&(!isEditableReviewStatus(fresh.data.status)||fresh.data.updated_at!==form.updated_at)))throw new Error("Compliance controls changed; reopen this period before saving.");
       const payload = {
         tenant_id: form.tenant_id,
         period_id: form.period_id,
@@ -115,15 +124,15 @@ export function AccountsComplianceStep({
       };
 
       const result = form.id
-        ? await supabase.from("accounts_compliance_profiles").update(payload).eq("id", form.id).eq("tenant_id", form.tenant_id).eq("period_id", periodId).select().single()
+        ? await supabase.from("accounts_compliance_profiles").update(payload).eq("id", form.id).eq("tenant_id", form.tenant_id).eq("period_id", periodId).eq("updated_at",form.updated_at!).in("status",["drafting","reopened"]).select().single()
         : await supabase.from("accounts_compliance_profiles").insert(payload).select().single();
-      if (result.error) throw result.error;
+      if (result.error||!result.data){setUncertain(true);throw new Error("Compliance save could not be confirmed; reopen and reconcile.");}
       const standardLabel = form.framework === "frs105" ? "FRS 105" : "FRS 102 Section 1A";
       const { error: periodError } = await supabase
         .from("accounts_periods")
         .update({ accounts_standard: standardLabel })
         .eq("id", periodId).eq("tenant_id", form.tenant_id).select("id").single();
-      if (periodError) throw periodError;
+      if (periodError){setUncertain(true);throw new Error("Controls saved but period standard update was not confirmed; reconcile before continuing.");}
       toast.success("Accounts compliance controls saved");
       await refresh();
       return true;
@@ -136,19 +145,28 @@ export function AccountsComplianceStep({
   };
 
   const markPrepared = async () => {
-    if (!canEdit || busy) return;
-    if (await save()) await onPrepare();
+    if (!canEdit || busy || dirty || !form.id) return;
+    await onPrepare();
   };
 
   const approve = async () => {
-    if (!canReview || isPreparer || form.status !== "prepared" || !reviewStatement.trim() || busy) return;
+    if (!canReview || isPreparer || form.status !== "prepared" || !reviewStatement.trim() || busy || uncertain) return;
     setBusy(true);
     try {
+      await confirmIdentity();
+      const statement=reviewNote(reviewStatement);
+      const period=await supabase.from("accounts_periods").select("client_id,status").eq("tenant_id",form.tenant_id).eq("id",periodId).single();
+      const fresh=await supabase.from("accounts_compliance_profiles").select("status,updated_at,prepared_by_user_id").eq("tenant_id",form.tenant_id).eq("period_id",periodId).single();
+      if(period.error||!period.data||period.data.status!=="review"||fresh.error||!fresh.data||fresh.data.updated_at!==form.updated_at||fresh.data.status!=="prepared"||!fresh.data.prepared_by_user_id||fresh.data.prepared_by_user_id===currentUserId)throw new Error("Prepared source changed or independent review is unavailable.");
+      const controls=await supabase.from("year_end_checks").select("check_key,status,notes",{count:"exact"}).eq("tenant_id",form.tenant_id).eq("client_id",period.data.client_id).eq("period_id",periodId).limit(200);
+      if(controls.error||controls.count==null||controls.data.length!==controls.count||!exactConfirmationCoverage(controls.data).ready||checks.some(check=>!check.passed))throw new Error("Required confirmations or accounting controls are incomplete.");
       const { error } = await supabase.rpc("approve_accounts_period", {
         p_period_id: periodId,
-        p_review_statement: reviewStatement,
+        p_review_statement: statement,
       });
       if (error) throw error;
+      const confirmed=await supabase.from("accounts_compliance_profiles").select("status,reviewed_by_user_id").eq("tenant_id",form.tenant_id).eq("period_id",periodId).single();
+      if(confirmed.error||confirmed.data.status!=="locked"||confirmed.data.reviewed_by_user_id!==currentUserId){setUncertain(true);throw new Error("Approval state could not be confirmed; reconcile before retrying.");}
       setReviewStatement("");
       toast.success("Final accounts approved and source data locked");
       await refresh();
@@ -160,14 +178,20 @@ export function AccountsComplianceStep({
   };
 
   const reopen = async () => {
-    if (!canReview || !isLocked || !reopenReason.trim() || busy) return;
+    if (!canReview || !isLocked || !reopenReason.trim() || busy || uncertain) return;
     setBusy(true);
     try {
+      await confirmIdentity();
+      const reason=reviewNote(reopenReason);
+      const fresh=await supabase.from("accounts_compliance_profiles").select("status,updated_at").eq("tenant_id",form.tenant_id).eq("period_id",periodId).single();
+      if(fresh.error||fresh.data.status!=="locked"||fresh.data.updated_at!==form.updated_at)throw new Error("Locked source changed; reopen this workspace.");
       const { error } = await supabase.rpc("reopen_accounts_period", {
         p_period_id: periodId,
-        p_reason: reopenReason,
+        p_reason: reason,
       });
       if (error) throw error;
+      const confirmed=await supabase.from("accounts_compliance_profiles").select("status").eq("tenant_id",form.tenant_id).eq("period_id",periodId).single();
+      if(confirmed.error||confirmed.data.status!=="reopened"){setUncertain(true);throw new Error("Reopen state could not be confirmed.");}
       setReopenReason("");
       toast.success("Accounts reopened with an audit event");
       await refresh();
@@ -190,6 +214,7 @@ export function AccountsComplianceStep({
 
   return (
     <div className="space-y-4">
+      {uncertain&&<p role="alert" className="text-sm text-destructive">An accounting control save could not be confirmed. Reopen this period and reconcile stored records.</p>}
       {isLocked && (
         <Alert className="border-emerald-500/40 bg-emerald-500/5">
           <LockKeyhole className="h-4 w-4 text-emerald-700" />
@@ -325,15 +350,16 @@ export function AccountsComplianceStep({
               {canEdit && (
                 <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-1">
                   <Button variant="outline" onClick={save} disabled={busy}><Save className="mr-2 h-4 w-4" /> Save controls</Button>
-                  <Button onClick={markPrepared} disabled={busy || checks.some((check) => !check.passed)}><FileCheck2 className="mr-2 h-4 w-4" /> Mark prepared</Button>
+                  <Button onClick={markPrepared} disabled={busy || dirty || !form.id || checks.some((check) => !check.passed)}><FileCheck2 className="mr-2 h-4 w-4" /> Mark prepared</Button>
+                  {dirty&&<p className="text-xs text-muted-foreground">Save changed controls before requesting review.</p>}
                 </div>
               )}
 
               {form.status === "prepared" && (
                 <div className="space-y-2 border-t pt-4">
                   <Label htmlFor="review-statement">Reviewer approval statement</Label>
-                  <Textarea id="review-statement" value={reviewStatement} onChange={(event) => setReviewStatement(event.target.value)} placeholder="I reviewed the final accounts, working papers and blocking controls…" rows={3} />
-                  <Button className="w-full" onClick={approve} disabled={busy || !canReview || isPreparer || !reviewStatement.trim()}><LockKeyhole className="mr-2 h-4 w-4" /> Approve and lock</Button>
+                  <Textarea id="review-statement" value={reviewStatement} onChange={(event) => setReviewStatement(event.target.value)} placeholder="I reviewed the final accounts, working papers and blocking controls…" rows={3} maxLength={1000} disabled={busy||!canReview||uncertain||isPreparer} />
+                  <Button className="w-full" onClick={approve} disabled={busy || uncertain || !canReview || isPreparer || reviewStatement.trim().length<12}><LockKeyhole className="mr-2 h-4 w-4" /> Approve and lock</Button>
                   {!canReview && <p className="text-xs text-muted-foreground">A manager, firm owner or super admin must complete reviewer approval.</p>}
                   {isPreparer && <p className="text-xs text-muted-foreground">The reviewer must be a different user from the preparer.</p>}
                 </div>
@@ -342,11 +368,12 @@ export function AccountsComplianceStep({
               {isLocked && canReview && (
                 <div className="space-y-2 border-t pt-4">
                   <Label htmlFor="reopen-reason">Reason for reopening</Label>
-                  <Textarea id="reopen-reason" value={reopenReason} onChange={(event) => setReopenReason(event.target.value)} placeholder="Describe the correction or new evidence requiring a change…" rows={3} />
-                  <Button variant="outline" className="w-full" onClick={reopen} disabled={busy || !reopenReason.trim()}><RotateCcw className="mr-2 h-4 w-4" /> Reopen accounts</Button>
+                  <Textarea id="reopen-reason" value={reopenReason} onChange={(event) => setReopenReason(event.target.value)} placeholder="Describe the correction or new evidence requiring a change…" rows={3} maxLength={1000} disabled={busy||uncertain} />
+                  <Button variant="outline" className="w-full" onClick={reopen} disabled={busy || uncertain || reopenReason.trim().length<12}><RotateCcw className="mr-2 h-4 w-4" /> Reopen accounts</Button>
                 </div>
               )}
 
+              {eventsQ.isError&&<p role="alert" className="text-xs">Approval history unavailable. <Button variant="outline" size="sm" onClick={()=>void eventsQ.refetch()}>Retry</Button></p>}
               {events.length > 0 && (
                 <div className="space-y-3 border-t pt-4">
                   <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Approval history</p>
