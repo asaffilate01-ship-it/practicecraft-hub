@@ -157,9 +157,9 @@ export default function PayrollWorkbench() {
     queryKey: ["all-payslips",tenantId,user?.id,selectedClientId,allRunIds,allowed],
     queryFn: async () => {
       if (allRunIds.length === 0) return [];
-      const { data, error } = await supabase
+      const { data, error, count } = await supabase
         .from("payslips")
-        .select("*")
+        .select("*", { count: "exact" })
         .eq("tenant_id",tenantId!)
         .in("pay_run_id", allRunIds)
         .order("employee_name");
