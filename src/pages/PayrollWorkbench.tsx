@@ -1,4 +1,4 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
 import { Link } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
@@ -29,7 +29,9 @@ import { PayDetailsGrid } from "@/components/payroll/PayDetailsGrid";
 import { RtiSchedule } from "@/components/payroll/RtiSchedule";
 import { PaymentsSummary } from "@/components/payroll/PaymentsSummary";
 import { PayslipsBatch } from "@/components/payroll/PayslipsBatch";
-import { calculatePay, type PayFrequency } from "@/components/payroll/PayCalculationEngine";
+import { RegularDeductionCheck } from "@/components/payroll/RegularDeductionCheck";
+import { payrollPeriod, validateDraftRun } from "@/lib/payrollPreparation";
+import { usePermissions } from "@/hooks/usePermissions";
 import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
 
 const fmt = (pence: number) => `£${(pence / 100).toFixed(2)}`;
@@ -42,6 +44,9 @@ const statusVariant = (s: string) => {
 
 export default function PayrollWorkbench() {
   const { user } = useAuth();
+  const { tenantId, userKind, can, loading: permissionsLoading } = usePermissions();
+  const allowed = !!user && !!tenantId && !permissionsLoading && userKind === "staff" && can("payroll","view");
+  const mayRun = allowed && can("payroll","run");
   const { selectedClientId, selectedClientName } = useClientContext();
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
@@ -63,8 +68,13 @@ export default function PayrollWorkbench() {
   // New run form
   const [newRunEmployerId, setNewRunEmployerId] = useState("");
   const [newRunPayDate, setNewRunPayDate] = useState("");
-  const [newRunPeriod, setNewRunPeriod] = useState("1");
+  const [newRunPeriodStart, setNewRunPeriodStart] = useState("");
+  const [newRunPeriodEnd, setNewRunPeriodEnd] = useState("");
+  const [draftUncertain, setDraftUncertain] = useState(false);
   const [newRunFrequency, setNewRunFrequency] = useState("monthly");
+  let derivedPeriod: ReturnType<typeof payrollPeriod> | undefined;
+  try { derivedPeriod = payrollPeriod(newRunPayDate,newRunFrequency); } catch { /* date or frequency not supported */ }
+  useEffect(() => { setSelectedRun(null); setShowCalcPreview(false); setCalcResult(null); setShowNewRun(false); setShowNewEmployer(false); setShowEmployeeForm(false); setDraftUncertain(false); }, [tenantId,user?.id,selectedClientId]);
 
   const { data: profile } = useQuery({
     queryKey: ["profile", user?.id],
@@ -73,47 +83,47 @@ export default function PayrollWorkbench() {
       if (error) throw error;
       return data;
     },
-    enabled: !!user,
+    enabled: allowed,
   });
 
   // Employers — scoped to selected client
-  const { data: employers = [] } = useQuery({
-    queryKey: ["payroll-employers", profile?.tenant_id, selectedClientId],
+  const { data: employers = [], isError: employersError } = useQuery({
+    queryKey: ["payroll-employers", tenantId, user?.id, selectedClientId, allowed],
     queryFn: async () => {
       let q = supabase
         .from("payroll_employers")
-        .select("*, clients(legal_name)")
+         .select("*, clients(legal_name)")
+        .eq("tenant_id",tenantId!)
         .order("created_at", { ascending: false });
       if (selectedClientId) q = q.eq("client_id", selectedClientId);
       const { data, error } = await q;
       if (error) throw error;
       return data;
     },
-    enabled: !!profile?.tenant_id,
+    enabled: allowed && profile?.tenant_id === tenantId,
   });
 
   // Clients for dropdown
-  const { data: clients = [] } = useQuery({
-    queryKey: ["clients-list", profile?.tenant_id],
+  const { data: clients = [], isError: clientsError } = useQuery({
+    queryKey: ["payroll-client-options",tenantId,user?.id,selectedClientId,allowed],
     queryFn: async () => {
-      const { data, error } = await supabase
-        .from("clients")
-        .select("id, legal_name, paye_reference")
-        .eq("status", "active")
-        .order("legal_name");
+      let q = supabase.from("clients").select("id, legal_name, paye_reference").eq("tenant_id",tenantId!).eq("status","active");
+      if (selectedClientId) q = q.eq("id",selectedClientId);
+      const { data,error } = await q.order("legal_name");
       if (error) throw error;
       return data;
     },
-    enabled: !!profile?.tenant_id,
+    enabled: allowed && profile?.tenant_id === tenantId,
   });
 
   // Pay runs — scoped to selected client's employers
-  const { data: payRuns = [], isLoading: runsLoading } = useQuery({
-    queryKey: ["pay-runs", profile?.tenant_id, selectedClientId],
+  const { data: payRuns = [], isLoading: runsLoading, isError: runsError, refetch: refetchRuns } = useQuery({
+    queryKey: ["pay-runs", tenantId,user?.id,selectedClientId,allowed],
     queryFn: async () => {
       let q = supabase
         .from("pay_runs")
         .select("*, payroll_employers!inner(employer_name, paye_reference, client_id, clients(legal_name))")
+        .eq("tenant_id",tenantId!)
         .order("pay_date", { ascending: false })
         .limit(100);
       if (selectedClientId) q = q.eq("payroll_employers.client_id", selectedClientId);
@@ -121,39 +131,43 @@ export default function PayrollWorkbench() {
       if (error) throw error;
       return data;
     },
-    enabled: !!profile?.tenant_id,
+    enabled: allowed && profile?.tenant_id === tenantId,
   });
 
   // Payslips for selected run
-  const { data: payslips = [] } = useQuery({
-    queryKey: ["payslips", selectedRun?.id],
+  const { data: payslips = [], isError: selectedSlipsError, isLoading: selectedSlipsLoading } = useQuery({
+    queryKey: ["payslips",tenantId,user?.id,selectedClientId,selectedRun?.id,allowed],
     queryFn: async () => {
-      const { data, error } = await supabase
+      const { data, error, count } = await supabase
         .from("payslips")
-        .select("*")
+        .select("*", { count: "exact" })
+        .eq("tenant_id",tenantId!)
         .eq("pay_run_id", selectedRun!.id)
         .order("employee_name");
       if (error) throw error;
+      if (count == null || data.length !== count) throw new Error("Complete payroll records unavailable; narrow your client selection");
       return data;
     },
-    enabled: !!selectedRun,
+    enabled: allowed && !!selectedRun && !runsError && payRuns.some(r=>r.id===selectedRun.id),
   });
 
   // ALL payslips across all runs for the year (for PayDetailsGrid)
   const allRunIds = useMemo(() => payRuns.map((r: any) => r.id), [payRuns]);
-  const { data: allPayslips = [] } = useQuery({
-    queryKey: ["all-payslips", allRunIds],
+  const { data: allPayslips = [], isError: allSlipsError, isLoading: allSlipsLoading, refetch: refetchAllSlips } = useQuery({
+    queryKey: ["all-payslips",tenantId,user?.id,selectedClientId,allRunIds,allowed],
     queryFn: async () => {
       if (allRunIds.length === 0) return [];
-      const { data, error } = await supabase
+      const { data, error, count } = await supabase
         .from("payslips")
-        .select("*")
+        .select("*", { count: "exact" })
+        .eq("tenant_id",tenantId!)
         .in("pay_run_id", allRunIds)
         .order("employee_name");
       if (error) throw error;
+      if (count == null || data.length !== count) throw new Error("Complete payroll records unavailable; narrow your client selection");
       return data;
     },
-    enabled: allRunIds.length > 0,
+    enabled: allowed && !runsError && allRunIds.length > 0,
   });
 
   // Employees
@@ -162,19 +176,20 @@ export default function PayrollWorkbench() {
   const [empEmployerFilter, setEmpEmployerFilter] = useState("all");
 
   // Employees — scoped to selected client's employers
-  const { data: employees = [] } = useQuery({
-    queryKey: ["payroll-employees", profile?.tenant_id, selectedClientId],
+  const { data: employees = [], isError: employeesError } = useQuery({
+    queryKey: ["payroll-employees",tenantId,user?.id,selectedClientId,allowed],
     queryFn: async () => {
       let q = supabase
         .from("payroll_employees")
         .select("*, payroll_employers!inner(employer_name, client_id)")
+        .eq("tenant_id",tenantId!)
         .order("last_name");
       if (selectedClientId) q = q.eq("payroll_employers.client_id", selectedClientId);
       const { data, error } = await q;
       if (error) throw error;
       return data;
     },
-    enabled: !!profile?.tenant_id,
+    enabled: allowed && profile?.tenant_id === tenantId,
   });
 
   const filteredEmployees = useMemo(() => {
@@ -221,8 +236,8 @@ export default function PayrollWorkbench() {
       leave_date: emp.leave_date || "", is_director: emp.is_director, annual_salary_pence: emp.annual_salary_pence || 0,
       hourly_rate_pence: emp.hourly_rate_pence, pay_method: emp.pay_method || "monthly",
       student_loan_plan: emp.student_loan_plan || "", postgrad_loan: emp.postgrad_loan,
-      pension_opt_out: emp.pension_opt_out, pension_employee_pct: emp.pension_employee_pct || 5,
-      pension_employer_pct: emp.pension_employer_pct || 3, is_active: emp.is_active,
+      pension_opt_out: emp.pension_opt_out, pension_employee_pct: emp.pension_employee_pct ?? 0,
+      pension_employer_pct: emp.pension_employer_pct ?? 0, is_active: emp.is_active,
       notes: emp.notes || "", employer_id: emp.employer_id,
       address_line1: emp.address_line1 || "", address_line2: emp.address_line2 || "",
       city: emp.city || "", county: emp.county || "", postcode: emp.postcode || "",
@@ -243,6 +258,7 @@ export default function PayrollWorkbench() {
 
   const saveEmployee = useMutation({
     mutationFn: async () => {
+      if (!mayRun || employersError || employeesError || !tenantId || !employers.some(e=>e.id===empForm.employer_id) || (editingEmployee && !employees.some(e=>e.id===editingEmployee.id && e.employer_id===empForm.employer_id))) throw new Error("Employee workspace or permission unavailable");
       const payload: any = {
         tenant_id: profile!.tenant_id,
         employer_id: empForm.employer_id,
@@ -273,7 +289,7 @@ export default function PayrollWorkbench() {
         p45_previous_tax_pence: empForm.p45_previous_tax_pence,
       };
       if (editingEmployee) {
-        const { error } = await supabase.from("payroll_employees").update(payload).eq("id", editingEmployee.id);
+        const { error } = await supabase.from("payroll_employees").update(payload).eq("tenant_id",tenantId!).eq("id", editingEmployee.id).select("id").single();
         if (error) throw error;
       } else {
         const { error } = await supabase.from("payroll_employees").insert(payload);
@@ -288,31 +304,10 @@ export default function PayrollWorkbench() {
     onError: (err: any) => toast.error(err.message),
   });
 
-  const deleteEmployee = useMutation({
-    mutationFn: async (id: string) => {
-      const { error } = await supabase.from("payroll_employees").delete().eq("id", id);
-      if (error) throw error;
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["payroll-employees"] });
-      toast.success("Employee deleted");
-    },
-  });
-
-  const toggleEmployeeActive = useMutation({
-    mutationFn: async ({ id, active }: { id: string; active: boolean }) => {
-      const { error } = await supabase.from("payroll_employees").update({ is_active: active }).eq("id", id);
-      if (error) throw error;
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["payroll-employees"] });
-      toast.success("Employee status updated");
-    },
-  });
-
   // Create employer
   const createEmployer = useMutation({
     mutationFn: async () => {
+      if (!mayRun || clientsError || !tenantId || !clients.some(c=>c.id===newEmployerClientId) || (selectedClientId && newEmployerClientId!==selectedClientId) || !newEmployerName.trim()) throw new Error("Choose an authorised client and employer name");
       const { error } = await supabase.from("payroll_employers").insert({
         tenant_id: profile!.tenant_id,
         client_id: newEmployerClientId,
@@ -331,135 +326,31 @@ export default function PayrollWorkbench() {
     },
   });
 
-  // Create pay run with auto-generate payslips
+  // Create a preparation header only: no unverified payroll amounts or payslips.
   const createPayRun = useMutation({
     mutationFn: async () => {
-      const payDate = new Date(newRunPayDate);
-      const periodEnd = new Date(payDate);
-      const periodStart = new Date(payDate);
-      if (newRunFrequency === "weekly") {
-        periodStart.setDate(periodStart.getDate() - 6);
-      } else if (newRunFrequency === "fortnightly") {
-        periodStart.setDate(periodStart.getDate() - 13);
-      } else {
-        periodStart.setMonth(periodStart.getMonth() - 1);
-        periodStart.setDate(periodStart.getDate() + 1);
-      }
-
-      const { data: run, error } = await supabase.from("pay_runs").insert({
-        tenant_id: profile!.tenant_id,
-        employer_id: newRunEmployerId,
-        tax_period: parseInt(newRunPeriod),
-        pay_date: newRunPayDate,
-        period_start: periodStart.toISOString().split("T")[0],
-        period_end: periodEnd.toISOString().split("T")[0],
-        pay_frequency: newRunFrequency,
-      }).select().single();
-      if (error) throw error;
-
-      // Auto-generate payslips for active employees
-      const activeEmps = employees.filter((e: any) => e.employer_id === newRunEmployerId && e.is_active);
-      if (activeEmps.length > 0) {
-        let totalGross = 0, totalTax = 0, totalNiEmp = 0, totalNiEr = 0, totalNet = 0, totalPensionEmp = 0, totalPensionEr = 0, totalSL = 0;
-
-        const slips = activeEmps.map((emp: any) => {
-          const calc = calculatePay({
-            annualSalaryPence: emp.annual_salary_pence || 0,
-            hourlyRatePence: emp.hourly_rate_pence || undefined,
-            frequency: (emp.pay_method || "monthly") as PayFrequency,
-            taxCode: emp.tax_code || "1257L",
-            niCategory: emp.ni_category || "A",
-            isDirector: emp.is_director,
-            studentLoanPlan: emp.student_loan_plan || undefined,
-            postgradLoan: emp.postgrad_loan,
-            pensionEmployeePct: emp.pension_employee_pct || 5,
-            pensionEmployerPct: emp.pension_employer_pct || 3,
-            pensionOptOut: emp.pension_opt_out,
-            week1Month1: emp.week1_month1,
-            currentPeriod: parseInt(newRunPeriod),
-          });
-
-          totalGross += calc.grossPence;
-          totalTax += calc.taxPence;
-          totalNiEmp += calc.niEmployeePence;
-          totalNiEr += calc.niEmployerPence;
-          totalNet += calc.netPence;
-          totalPensionEmp += calc.pensionEmployeePence;
-          totalPensionEr += calc.pensionEmployerPence;
-          totalSL += calc.studentLoanPence + calc.postgradLoanPence;
-
-          return {
-            tenant_id: profile!.tenant_id,
-            pay_run_id: run.id,
-            employee_id: emp.id,
-            employee_name: `${emp.first_name} ${emp.last_name}`,
-            ni_number: emp.ni_number,
-            tax_code: emp.tax_code,
-            gross_pence: calc.grossPence,
-            tax_pence: calc.taxPence,
-            ni_employee_pence: calc.niEmployeePence,
-            ni_employer_pence: calc.niEmployerPence,
-            net_pence: calc.netPence,
-            student_loan_pence: calc.studentLoanPence + calc.postgradLoanPence,
-            pension_employee_pence: calc.pensionEmployeePence,
-            pension_employer_pence: calc.pensionEmployerPence,
-            holiday_pay_pence: calc.holidayPayPence,
-            sick_pay_pence: calc.sickPayPence,
-            smp_pence: calc.smpPence,
-            spp_pence: calc.sppPence,
-            sap_pence: calc.sapPence,
-            shpp_pence: calc.shppPence,
-            hours_worked: emp.hourly_rate_pence ? 0 : 0,
-            deductions_json: [],
-            additions_json: [],
-          };
-        });
-
-        const { error: slipErr } = await supabase.from("payslips").insert(slips);
-        if (slipErr) console.error("Payslip insert error:", slipErr);
-
-        // Update run totals
-        await supabase.from("pay_runs").update({
-          total_gross_pence: totalGross,
-          total_tax_pence: totalTax,
-          total_ni_employee_pence: totalNiEmp,
-          total_ni_employer_pence: totalNiEr,
-          total_net_pence: totalNet,
-          total_pension_employee_pence: totalPensionEmp,
-          total_pension_employer_pence: totalPensionEr,
-          total_student_loan_pence: totalSL,
-        }).eq("id", run.id);
-      }
+      if (!mayRun || employersError || runsError || !tenantId || !user || draftUncertain) throw new Error("Payroll preparation is not authorised");
+      const employer=employers.find(e=>e.id===newRunEmployerId);
+      if (!employer || !employer.is_active || employer.pay_frequency!==newRunFrequency || (selectedClientId && employer.client_id!==selectedClientId)) throw new Error("Select an active employer and its recorded pay frequency");
+      const period=validateDraftRun(newRunPayDate,newRunPeriodStart,newRunPeriodEnd,newRunFrequency);
+      const identity=await supabase.auth.getUser();
+      if(identity.error||identity.data.user?.id!==user.id)throw new Error("Session changed; sign in again");
+      const existing=await supabase.from("pay_runs").select("id").eq("tenant_id",tenantId).eq("employer_id",employer.id).eq("pay_date",newRunPayDate).limit(1);
+      if(existing.error)throw existing.error;
+      if(existing.data.length)throw new Error("A payroll record already exists for this employer and payment date. Review it before creating another.");
+      const {data,error}=await supabase.from("pay_runs").insert({
+        tenant_id:tenantId,employer_id:employer.id,tax_year:period.taxYear,tax_period:period.taxPeriod,
+        pay_date:newRunPayDate,period_start:newRunPeriodStart,period_end:newRunPeriodEnd,pay_frequency:newRunFrequency,status:"draft",
+        notes:"Preparation header only — independently verified payroll inputs and calculations required; no payslips generated.",
+      }).select("id").single();
+      if(error||!data){setDraftUncertain(true);throw new Error("Draft creation could not be confirmed. Refresh the run list and reconcile before retrying.");}
+      return data.id;
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["pay-runs"] });
-      queryClient.invalidateQueries({ queryKey: ["payslips"] });
-      setShowNewRun(false);
-      toast.success("Pay run created with auto-calculated payslips");
-    },
+    onSuccess:()=>{void queryClient.invalidateQueries({queryKey:["pay-runs"]});setShowNewRun(false);toast.success("Payroll preparation draft created. No payslips or payments generated.");},
+    onError:(e:unknown)=>{void queryClient.invalidateQueries({queryKey:["pay-runs"]});toast.error(e instanceof Error?e.message:"Payroll draft unavailable");},
   });
 
-
-
-  // Preview pay calculation for employee
-  const previewCalc = (emp: any) => {
-    const result = calculatePay({
-      annualSalaryPence: emp.annual_salary_pence || 0,
-      hourlyRatePence: emp.hourly_rate_pence || undefined,
-      frequency: (emp.pay_method || "monthly") as PayFrequency,
-      taxCode: emp.tax_code || "1257L",
-      niCategory: emp.ni_category || "A",
-      isDirector: emp.is_director,
-      studentLoanPlan: emp.student_loan_plan || undefined,
-      postgradLoan: emp.postgrad_loan,
-      pensionEmployeePct: emp.pension_employee_pct || 5,
-      pensionEmployerPct: emp.pension_employer_pct || 3,
-      pensionOptOut: emp.pension_opt_out,
-      week1Month1: emp.week1_month1,
-    });
-    setCalcResult({ emp, result });
-    setShowCalcPreview(true);
-  };
+  const previewCalc=(emp:any)=>{if(!allowed)return;setCalcResult({emp});setShowCalcPreview(true);};
 
   // KPIs
   const draftRuns = payRuns.filter((r: any) => r.status === "draft").length;
@@ -477,9 +368,10 @@ export default function PayrollWorkbench() {
     });
   }, [payRuns, search, statusFilter]);
 
+  if (!allowed) return <Card><CardContent className="p-6" role="status">{permissionsLoading?"Checking payroll access…":"Payroll access unavailable."}</CardContent></Card>;
   return (
     <div className="space-y-6">
-      <div role="note" className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">Calculation validation outstanding: the current calculator uses hard-coded historical rates. Independently validate payroll figures before use. Open a pay run to review employee totals and reconciliation checks.</div>
+      <div role="note" className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">Payroll preparation only. New runs record confirmed dates without generating unverified payslips. Use the employee deduction check for supported 2026/27 NI and loan comparisons; full PAYE and statutory payroll calculation require independent validation.</div>
       <WorkspacePageHeader eyebrow="PAYE and Real Time Information" title="Payroll (RTI)" description={
           <>
             {selectedClientName
@@ -488,24 +380,27 @@ export default function PayrollWorkbench() {
           </>
         } actions={<>
           <Badge variant="outline">RTI test mode</Badge>
-          <Button variant="outline" className="gap-1.5" disabled={!selectedClientId} onClick={() => { setNewEmployerClientId(selectedClientId || ""); setShowNewEmployer(true); }}>
+          <Button variant="outline" className="gap-1.5" disabled={!mayRun || !selectedClientId} onClick={() => { setNewEmployerClientId(selectedClientId || ""); setShowNewEmployer(true); }}>
             <Users className="w-3.5 h-3.5" /> Add Employer
           </Button>
-          <Button className="gap-1.5" onClick={() => {
+          <Button className="gap-1.5" disabled={!mayRun || draftUncertain || !employers.length} onClick={() => {
             const emp = employers[0];
             setNewRunEmployerId(emp?.id || "");
             setNewRunFrequency(emp?.pay_frequency || "monthly");
+            setNewRunPayDate(""); setNewRunPeriodStart(""); setNewRunPeriodEnd("");
             setShowNewRun(true);
           }}>
             <Plus className="w-3.5 h-3.5" /> New Pay Run
           </Button>
         </>} />
 
+      {runsError && <div role="alert" className="rounded border p-3">Payroll records unavailable. <Button variant="outline" onClick={()=>void refetchRuns()}>Retry</Button></div>}
+      {draftUncertain && <p role="alert" className="text-sm text-destructive">Check the saved payroll records before reopening this workspace and retrying an unconfirmed creation.</p>}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <KPICard title="Draft Runs" value={draftRuns} change="Awaiting finalisation" changeType={draftRuns ? "negative" : "positive"} icon={FileText} iconColor="bg-warning/10" />
-        <KPICard title="Finalised" value={finalisedRuns} change="Ready for FPS" changeType="neutral" icon={CheckCircle2} iconColor="bg-[hsl(var(--success))]/10" />
-        <KPICard title="Recorded as submitted" value={submittedRuns} change="Verify receipt in Submissions" changeType="neutral" icon={Send} iconColor="bg-[hsl(var(--info))]/10" />
-        <KPICard title="Total Net Pay" value={fmt(totalNet)} change="All runs" changeType="neutral" icon={Banknote} iconColor="bg-primary/10" />
+        <KPICard title="Draft Runs" value={runsError||runsLoading?"—":draftRuns} change="Preparation records" changeType={draftRuns ? "negative" : "positive"} icon={FileText} iconColor="bg-warning/10" />
+        <KPICard title="Finalised" value={runsError||runsLoading?"—":finalisedRuns} change="Recorded status only" changeType="neutral" icon={CheckCircle2} iconColor="bg-[hsl(var(--success))]/10" />
+        <KPICard title="Recorded as submitted" value={runsError||runsLoading?"—":submittedRuns} change="Verify receipt in Submissions" changeType="neutral" icon={Send} iconColor="bg-[hsl(var(--info))]/10" />
+        <KPICard title="Recorded net pay" value={runsError||runsLoading?"—":fmt(totalNet)} change="Latest 100 visible runs" changeType="neutral" icon={Banknote} iconColor="bg-primary/10" />
       </div>
 
       <Tabs defaultValue="pay-details">
@@ -524,13 +419,13 @@ export default function PayrollWorkbench() {
 
         {/* ── Pay Details (Moneysoft year grid) ── */}
         <TabsContent value="pay-details" className="mt-4">
-          <PayDetailsGrid
+          {runsError || allSlipsError || employeesError || employersError ? <div role="alert" className="rounded border p-4">Payroll details unavailable. <Button variant="outline" onClick={()=>{void refetchAllSlips();void refetchRuns();}}>Retry</Button></div> : runsLoading || allSlipsLoading ? <p role="status">Loading recorded payroll details…</p> : <PayDetailsGrid
             employees={employees}
             payRuns={payRuns}
             payslips={allPayslips}
             frequency={employers[0]?.pay_frequency || "monthly"}
-            taxYear={employers[0]?.tax_year || "2025/26"}
-          />
+            taxYear={employers[0]?.tax_year || ""}
+          />}
         </TabsContent>
 
         {/* ── Pay Runs ─────────────────────── */}
@@ -629,7 +524,7 @@ export default function PayrollWorkbench() {
                 <SelectItem value="inactive">Leavers</SelectItem>
               </SelectContent>
             </Select>
-            <Button className="gap-1.5" onClick={openNewEmployee} disabled={employers.length === 0}>
+            <Button className="gap-1.5" onClick={openNewEmployee} disabled={!mayRun || employers.length === 0}>
               <UserPlus className="w-3.5 h-3.5" /> Add Employee
             </Button>
           </div>
@@ -684,15 +579,11 @@ export default function PayrollWorkbench() {
                               <Button variant="ghost" size="sm" onClick={() => previewCalc(emp)} title="Preview pay">
                                 <Calculator className="w-3.5 h-3.5" />
                               </Button>
-                              <Button variant="ghost" size="sm" onClick={() => openEditEmployee(emp)} title="Edit">
+                              <Button variant="ghost" size="sm" disabled={!mayRun} onClick={() => openEditEmployee(emp)} title="Edit">
                                 <Pencil className="w-3.5 h-3.5" />
                               </Button>
-                              <Button variant="ghost" size="sm" onClick={() => toggleEmployeeActive.mutate({ id: emp.id, active: !emp.is_active })} title={emp.is_active ? "Mark as leaver" : "Re-activate"}>
-                                <UserMinus className="w-3.5 h-3.5" />
-                              </Button>
-                              <Button variant="ghost" size="sm" className="text-destructive hover:text-destructive" onClick={() => { if (confirm(`Delete ${emp.first_name} ${emp.last_name}?`)) deleteEmployee.mutate(emp.id); }} title="Delete">
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </Button>
+
+
                             </div>
                           </TableCell>
                         </TableRow>
@@ -778,7 +669,7 @@ export default function PayrollWorkbench() {
               </Select>
             </div>
           )}
-          {selectedRun ? (
+          {selectedSlipsError ? <p role="alert">Payslip records unavailable.</p> : selectedSlipsLoading && selectedRun ? <p>Loading records…</p> : selectedRun ? (
             <PayslipsBatch payslips={payslips} payRun={selectedRun} />
           ) : (
             <Card className="py-12 text-center">
@@ -804,7 +695,7 @@ export default function PayrollWorkbench() {
               </Select>
             </div>
           )}
-          {selectedRun ? (
+          {selectedSlipsError ? <p role="alert">Payment records unavailable.</p> : selectedSlipsLoading && selectedRun ? <p>Loading records…</p> : selectedRun ? (
             <PaymentsSummary payslips={payslips} payRun={selectedRun} employees={employees} />
           ) : (
             <Card className="py-12 text-center">
@@ -883,39 +774,11 @@ export default function PayrollWorkbench() {
 
       {/* Pay calculation preview */}
       <Dialog open={showCalcPreview} onOpenChange={setShowCalcPreview}>
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-w-2xl max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Pay Preview — {calcResult?.emp?.first_name} {calcResult?.emp?.last_name}</DialogTitle>
           </DialogHeader>
-          {calcResult?.result && (
-            <div className="space-y-3">
-              <Card><CardContent className="p-3 space-y-1.5">
-                <div className="text-xs font-semibold text-muted-foreground uppercase">Earnings</div>
-                <div className="flex justify-between text-sm"><span>Basic Pay</span><span className="font-mono">{fmt(calcResult.result.basicPayPence)}</span></div>
-                {calcResult.result.overtimePence > 0 && <div className="flex justify-between text-sm"><span>Overtime</span><span className="font-mono">{fmt(calcResult.result.overtimePence)}</span></div>}
-                <div className="flex justify-between text-sm font-semibold border-t pt-1"><span>Gross Pay</span><span className="font-mono">{fmt(calcResult.result.grossPence)}</span></div>
-              </CardContent></Card>
-              <Card><CardContent className="p-3 space-y-1.5">
-                <div className="text-xs font-semibold text-muted-foreground uppercase">Deductions</div>
-                <div className="flex justify-between text-sm"><span>Income Tax</span><span className="font-mono text-destructive">-{fmt(calcResult.result.taxPence)}</span></div>
-                <div className="flex justify-between text-sm"><span>Employee NI</span><span className="font-mono text-destructive">-{fmt(calcResult.result.niEmployeePence)}</span></div>
-                {calcResult.result.pensionEmployeePence > 0 && <div className="flex justify-between text-sm"><span>Pension</span><span className="font-mono text-destructive">-{fmt(calcResult.result.pensionEmployeePence)}</span></div>}
-                {calcResult.result.studentLoanPence > 0 && <div className="flex justify-between text-sm"><span>Student Loan</span><span className="font-mono text-destructive">-{fmt(calcResult.result.studentLoanPence)}</span></div>}
-              </CardContent></Card>
-              <Card className="bg-primary/5 border-primary/20"><CardContent className="p-3">
-                <div className="flex justify-between items-center">
-                  <span className="text-sm font-semibold">Net Pay</span>
-                  <span className="text-xl font-bold">{fmt(calcResult.result.netPence)}</span>
-                </div>
-              </CardContent></Card>
-              <Card><CardContent className="p-3 space-y-1.5">
-                <div className="text-xs font-semibold text-muted-foreground uppercase">Employer Costs</div>
-                <div className="flex justify-between text-sm"><span>Employer NI</span><span className="font-mono">{fmt(calcResult.result.niEmployerPence)}</span></div>
-                <div className="flex justify-between text-sm"><span>Employer Pension</span><span className="font-mono">{fmt(calcResult.result.pensionEmployerPence)}</span></div>
-                <div className="flex justify-between text-sm font-semibold border-t pt-1"><span>Total Cost</span><span className="font-mono">{fmt(calcResult.result.grossPence + calcResult.result.niEmployerPence + calcResult.result.pensionEmployerPence)}</span></div>
-              </CardContent></Card>
-            </div>
-          )}
+          {calcResult?.emp && <RegularDeductionCheck key={calcResult.emp.id} employee={calcResult.emp} />}
         </DialogContent>
       </Dialog>
 
@@ -945,7 +808,7 @@ export default function PayrollWorkbench() {
                 </SelectContent>
               </Select>
             </div>
-            <Button className="w-full" onClick={() => createEmployer.mutate()} disabled={!newEmployerClientId || !newEmployerName}>Create Employer</Button>
+            <Button className="w-full" onClick={() => createEmployer.mutate()} disabled={!mayRun || createEmployer.isPending || !newEmployerClientId || !newEmployerName}>Create Employer</Button>
           </div>
         </DialogContent>
       </Dialog>
@@ -968,11 +831,12 @@ export default function PayrollWorkbench() {
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-2"><Label>Pay Date</Label><Input type="date" value={newRunPayDate} onChange={(e) => setNewRunPayDate(e.target.value)} /></div>
-              <div className="space-y-2"><Label>Tax Period</Label><Input type="number" min="1" max={newRunFrequency === "weekly" ? "52" : "12"} value={newRunPeriod} onChange={(e) => setNewRunPeriod(e.target.value)} /></div>
+              <div className="space-y-2"><Label>Derived tax year / period</Label><p className="text-sm">{derivedPeriod ? `${derivedPeriod.taxYear} · P${derivedPeriod.taxPeriod}` : "Choose weekly/monthly payment date"}</p></div>
+              <div className="space-y-2"><Label>Earnings period start</Label><Input type="date" value={newRunPeriodStart} onChange={e=>setNewRunPeriodStart(e.target.value)}/></div><div className="space-y-2"><Label>Earnings period end</Label><Input type="date" value={newRunPeriodEnd} onChange={e=>setNewRunPeriodEnd(e.target.value)}/></div>
             </div>
             <div className="space-y-2">
               <Label>Frequency</Label>
-              <Select value={newRunFrequency} onValueChange={setNewRunFrequency}>
+              <Select value={newRunFrequency} disabled onValueChange={setNewRunFrequency}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="weekly">Weekly</SelectItem>
@@ -982,9 +846,9 @@ export default function PayrollWorkbench() {
                 </SelectContent>
               </Select>
             </div>
-            <p className="text-xs text-muted-foreground">Payslips will be auto-generated for all active employees with UK tax/NI calculations.</p>
-            <Button className="w-full" onClick={() => createPayRun.mutate()} disabled={!newRunEmployerId || !newRunPayDate || createPayRun.isPending}>
-              {createPayRun.isPending ? "Calculating…" : "Create Pay Run & Calculate"}
+            <p className="text-xs text-muted-foreground">The date controls currently support weekly and monthly employers. This creates a preparation record only; independently checked pay figures must be supplied through a verified workflow.</p>
+            <Button className="w-full" onClick={() => createPayRun.mutate()} disabled={!mayRun || draftUncertain || !newRunEmployerId || !derivedPeriod || !newRunPeriodStart || !newRunPeriodEnd || createPayRun.isPending}>
+              {createPayRun.isPending ? "Creating…" : "Create preparation draft"}
             </Button>
           </div>
         </DialogContent>
@@ -1170,7 +1034,7 @@ export default function PayrollWorkbench() {
               <div className="flex items-center gap-2"><Switch checked={empForm.is_active} onCheckedChange={(v) => setEmpForm({ ...empForm, is_active: v })} /><Label className="text-xs">Active</Label></div>
             </div>
 
-            <Button className="w-full" onClick={() => saveEmployee.mutate()} disabled={!empForm.first_name || !empForm.last_name || !empForm.employer_id || saveEmployee.isPending}>
+            <Button className="w-full" onClick={() => saveEmployee.mutate()} disabled={!mayRun || !empForm.first_name || !empForm.last_name || !empForm.employer_id || saveEmployee.isPending}>
               {editingEmployee ? "Update Employee" : "Add Employee"}
             </Button>
           </div>

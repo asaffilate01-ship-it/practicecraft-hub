@@ -8,7 +8,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Printer, Mail, Download, FileText, CheckCircle } from "lucide-react";
 import { toast } from "sonner";
 
-const fmt = (pence: number) => `£${(pence / 100).toFixed(2)}`;
+const fmt = (pence: number) => Number.isSafeInteger(pence) ? new Intl.NumberFormat("en-GB",{style:"currency",currency:"GBP"}).format(pence/100) : "—";
 
 /**
  * Moneysoft-style Payslips batch print/email screen.
@@ -43,33 +43,9 @@ export function PayslipsBatch({ payslips, payRun }: PayslipsBatchProps) {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <Select value={layout} onValueChange={setLayout}>
-          <SelectTrigger className="w-[200px]"><SelectValue /></SelectTrigger>
-          <SelectContent>
-            <SelectItem value="standard">Standard Layout</SelectItem>
-            <SelectItem value="compact">Compact (2 per page)</SelectItem>
-            <SelectItem value="detailed">Detailed with YTD</SelectItem>
-          </SelectContent>
-        </Select>
-        <Button variant="outline" onClick={toggleAll}>
-          {allSelected ? "Deselect All" : "Select All"}
-        </Button>
-        <div className="ml-auto flex gap-2">
-          <Button variant="outline" size="sm" disabled={selectedIds.size === 0} onClick={() => toast.success(`Generating ${selectedIds.size} payslip PDFs...`)}>
-            <Download className="h-4 w-4 mr-1" /> Download PDF
-          </Button>
-          <Button variant="outline" size="sm" disabled={selectedIds.size === 0} onClick={() => toast.success(`Printing ${selectedIds.size} payslips...`)}>
-            <Printer className="h-4 w-4 mr-1" /> Print
-          </Button>
-          <Button size="sm" disabled={selectedIds.size === 0} onClick={() => toast.success(`Emailing ${selectedIds.size} payslips to employees...`)}>
-            <Mail className="h-4 w-4 mr-1" /> Email Payslips
-          </Button>
-        </div>
-      </div>
-
+      <p className="text-sm text-muted-foreground">Recorded payslip information for review. Bulk PDF generation, printing and email delivery require an independently validated payslip release workflow and are not available here.</p>
       <Card>
-        <CardContent className="p-0">
+        <CardContent className="overflow-x-auto">
           <Table>
             <TableHeader>
               <TableRow>
@@ -107,11 +83,11 @@ export function PayslipsBatch({ payslips, payRun }: PayslipsBatchProps) {
                     <TableCell className="text-right font-mono text-sm">{fmt(ps.gross_pence)}</TableCell>
                     <TableCell className="text-right font-mono text-sm">{fmt(ps.tax_pence)}</TableCell>
                     <TableCell className="text-right font-mono text-sm">{fmt(ps.ni_employee_pence)}</TableCell>
-                    <TableCell className="text-right font-mono text-sm">{fmt(ps.pension_employee_pence || 0)}</TableCell>
+                    <TableCell className="text-right font-mono text-sm">{fmt(ps.pension_employee_pence)}</TableCell>
                     <TableCell className="text-right font-mono text-sm font-semibold">{fmt(ps.net_pence)}</TableCell>
                     <TableCell>
                       <Badge variant="outline" className="text-[10px] gap-1">
-                        <CheckCircle className="h-3 w-3" /> Calculated
+                        <CheckCircle className="h-3 w-3" /> Recorded
                       </Badge>
                     </TableCell>
                   </TableRow>
