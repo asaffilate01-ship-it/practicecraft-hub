@@ -86,9 +86,10 @@ export function EvidenceControlStep({ clientId, periodId, periodStart, periodEnd
             </div>
             <CardDescription>Complete the bank-document review and year-end controls before relying on the trial balance and generated statements.</CardDescription>
           </div>
-          <Button onClick={() => navigate(`/review-centre?client=${clientId}&period=${periodId}`)}>
-            Open AI Review Centre <ArrowRight className="ml-2 h-4 w-4" />
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            {can("documents","view") && <Button variant="outline" onClick={() => navigate("/documents/requests?client="+encodeURIComponent(clientId))}>Request / review evidence</Button>}
+            <Button onClick={() => navigate(`/review-centre?client=${clientId}&period=${periodId}`)}>Open AI Review Centre <ArrowRight className="ml-2 h-4 w-4" /></Button>
+          </div>
         </CardHeader>
         <CardContent>
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
