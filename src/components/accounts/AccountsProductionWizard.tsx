@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { Link } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
@@ -71,7 +72,9 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
   const [uncertainSave, setUncertainSave] = useState(false);
   
 
-  const entityType = period?.clients?.entity_type || "ltd";
+  const entityType = period?.clients?.entity_type || "unknown";
+  const genericSupported = ["ltd", "sole_trader", "partnership"].includes(entityType);
+  const specialistRoute = entityType === "charity" ? "/charities" : entityType === "llp" ? "/partnerships" : null;
   const clientName = period?.clients?.legal_name || "Client";
   const companyNumber = period?.clients?.company_number;
   const utr = period?.clients?.utr;
@@ -193,7 +196,7 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
   }, [existingComp]);
 
   const sourcesReady = allowed && complianceReady && !complianceError && tbReady && !tbError && compReady && !compError;
-  const maySave = mayPrepare && sourcesReady && !uncertainSave && !isLocked && existingCompliance?.status !== "prepared";
+  const maySave = genericSupported && mayPrepare && sourcesReady && !uncertainSave && !isLocked && existingCompliance?.status !== "prepared";
   const saveTB = async (): Promise<boolean> => {
     if (!maySave || !tenantId || !period.id) {
       toast.error("Accounts cannot be saved until authorised source records are loaded and unlocked.");
@@ -245,8 +248,8 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
     }
     setSaving(true);
     try {
-      if (entityType === "charity" || entityType === "trust" || !["ltd", "llp", "sole_trader", "partnership"].includes(entityType)) throw new Error("Use the specialist entity workspace; no generic tax return will be generated for this entity.");
-      const compType = entityType === "ltd" ? "ct600" : (entityType === "partnership" || entityType === "llp") ? "sa800" : "sa100";
+      if (!genericSupported) throw new Error("Use the specialist entity workspace; no generic tax return will be generated for this entity.");
+      const compType = entityType === "ltd" ? "ct600" : entityType === "partnership" ? "sa800" : "sa100";
       const payload = {
         tenant_id: tenantId,
         period_id: period.id,
@@ -309,6 +312,7 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
   const currentStep = STEPS[step];
 
   if (!allowed) return <Card><CardContent className="p-6 text-sm" role="status">Accounts workspace unavailable or access not confirmed. <Button variant="outline" onClick={onClose}>Back</Button></CardContent></Card>;
+  if (!genericSupported) return <Card><CardContent className="space-y-3 p-6"><h2 className="font-semibold">Specialist accounts preparation required</h2><p className="text-sm text-muted-foreground">The generic company/sole-trader/partnership wizard does not yet support the reporting and tax treatment for {entityType}. Existing accounting records have not been changed.</p><div className="flex flex-wrap gap-2"><Button variant="outline" onClick={onClose}>Back</Button>{specialistRoute && <Button asChild><Link to={specialistRoute}>Open specialist workbench</Link></Button>}</div></CardContent></Card>;
   if (!sourcesReady) return <Card><CardContent className="p-6 text-sm" role="status">{complianceError || tbError || compError ? "Source workpapers could not be loaded. Editing is paused to protect existing records." : "Loading source workpapers…"} <Button variant="outline" onClick={() => { void refetchCompliance(); void refetchTB(); void refetchComp(); }}>Retry</Button> <Button variant="outline" onClick={onClose}>Back</Button></CardContent></Card>;
 
   return (
