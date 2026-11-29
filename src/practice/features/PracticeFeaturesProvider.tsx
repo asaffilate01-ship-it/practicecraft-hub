@@ -2,60 +2,30 @@ import React, { createContext, useContext } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { usePermissions } from "@/hooks/usePermissions";
+import { useAuth } from "@/contexts/AuthContext";
+import { recordedModules, practiceFeatureFlags, type FeatureFlags } from "@/lib/subscriptionEntitlements";
 
-type Features = Record<string, boolean>;
-const Ctx = createContext<Features>({});
+const Ctx = createContext<FeatureFlags>({});
+export function usePracticeFeatures(): FeatureFlags { return useContext(Ctx); }
 
-export function usePracticeFeatures(): Features {
-  return useContext(Ctx);
-}
-
-/**
- * Replaces fixture-based feature flags with DB-driven plan gating.
- * Reads the tenant's subscription → plan → allowed_modules and builds a boolean map.
- */
+/** Navigation entitlements are separate from database authorisation. */
 export function PracticeFeaturesProvider({ children }: { children: React.ReactNode }) {
-  const { tenantId } = usePermissions();
-
-  const { data: features } = useQuery({
-    queryKey: ["tenant-features", tenantId],
+  const { tenantId, userKind, role, loading } = usePermissions();
+  const { user } = useAuth();
+  const allowed = !!user && !!tenantId && !!role && !loading && userKind === "staff";
+  const query = useQuery({
+    queryKey: ["tenant-features", tenantId, user?.id, role, allowed],
+    enabled: allowed,
     queryFn: async () => {
-      // Get tenant subscription + plan
-      const { data: sub, error: subErr } = await supabase
-        .from("tenant_subscriptions")
-        .select("plan_id, status, subscription_plans(allowed_modules)")
-        .eq("tenant_id", tenantId!)
-        .in("status", ["active", "trial"])
-        .limit(1)
-        .single();
-
-      if (subErr || !sub) {
-        // Fallback: no subscription = no modules (except basics)
-        return { clients: true, tasks: true } as Features;
-      }
-
-      const plan = sub.subscription_plans as any;
-      const allowedModules: string[] = plan?.allowed_modules || [];
-
-      // Build boolean map of all known modules
-      const allModules = [
-        "clients", "tasks", "bookkeeping", "vat", "payroll", "accounts",
-        "secretarial", "incorporations", "submissions", "documents",
-        "billing", "kyc_aml", "reports", "practice_mgmt",
-      ];
-
-      const featureMap: Features = {};
-      for (const mod of allModules) {
-        featureMap[mod] = allowedModules.includes(mod);
-      }
-      return featureMap;
+      const { data, error } = await supabase.from("tenant_subscriptions")
+        .select("status, subscription_plans(allowed_modules)")
+        .eq("tenant_id", tenantId!).in("status", ["active", "trial"]).maybeSingle();
+      if (error) throw error;
+      return recordedModules(data?.status, data?.subscription_plans?.allowed_modules);
     },
-    enabled: !!tenantId,
-    staleTime: 5 * 60_000,
+    staleTime: 60_000,
   });
-
-  // Subscription authority remains local; never enable paid modules while unresolved.
-  const resolvedFeatures = features ?? {};
-
-  return <Ctx.Provider value={resolvedFeatures}>{children}</Ctx.Provider>;
+  // Keep basic staff navigation, but never expose optional modules on lookup errors.
+  const resolved = allowed ? practiceFeatureFlags(query.isSuccess && !query.isError ? query.data : null) : {};
+  return <Ctx.Provider value={resolved}>{children}</Ctx.Provider>;
 }

@@ -2,75 +2,30 @@ import React, { createContext, useContext } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { usePermissions } from "@/hooks/usePermissions";
+import { useAuth } from "@/contexts/AuthContext";
+import { recordedModules, portalFeatureFlags, type FeatureFlags } from "@/lib/subscriptionEntitlements";
 
-type Features = Record<string, boolean>;
-const FeaturesCtx = createContext<Features>({});
+const FeaturesCtx = createContext<FeatureFlags>({});
+export function useFeatures() { return useContext(FeaturesCtx); }
 
-export function useFeatures() {
-  return useContext(FeaturesCtx);
-}
-
-/**
- * DB-driven portal feature flags.
- * Reads the tenant's subscription → plan → allowed_modules.
- */
+/** Optional portal navigation is enabled only by an explicitly recorded plan. */
 export function FeaturesProvider({ children }: { children: React.ReactNode }) {
-  const { tenantId } = usePermissions();
-
-  const { data: features } = useQuery({
-    queryKey: ["portal-features", tenantId],
+  const { tenantId, userKind, role, loading } = usePermissions();
+  const { user } = useAuth();
+  const allowed = !!user && !!tenantId && !loading && userKind === "portal" && (role === "client_admin" || role === "client_user");
+  const query = useQuery({
+    queryKey: ["portal-features", tenantId, user?.id, role, allowed],
+    enabled: allowed,
     queryFn: async () => {
-      const { data: sub, error } = await supabase
-        .from("tenant_subscriptions")
-        .select("plan_id, status, subscription_plans(allowed_modules)")
-        .eq("tenant_id", tenantId!)
-        .in("status", ["active", "trial"])
-        .limit(1)
-        .single();
-
-      if (error || !sub) {
-        // Fallback: show basic features
-        return { deadlines: true, documents: true, messages: true, settings: true } as Features;
-      }
-
-      const plan = sub.subscription_plans as any;
-      const allowed: string[] = plan?.allowed_modules || [];
-
-      // Map plan modules to portal features
-      const portalFeatureMap: Record<string, string[]> = {
-        vat: ["vat"],
-        payroll: ["payslips"],
-        documents: ["documents"],
-        billing: ["invoices"],
-        submissions: ["submissions"],
-        clients: ["deadlines", "messages"],
-      };
-
-      const result: Features = {
-        deadlines: true,
-        documents: true,
-        messages: true,
-        settings: true,
-      };
-
-      for (const mod of allowed) {
-        const mapped = portalFeatureMap[mod];
-        if (mapped) {
-          for (const f of mapped) result[f] = true;
-        }
-      }
-
-      return result;
+      const { data, error } = await supabase.from("tenant_subscriptions")
+        .select("status, subscription_plans(allowed_modules)")
+        .eq("tenant_id", tenantId!).in("status", ["active", "trial"]).maybeSingle();
+      if (error) throw error;
+      return recordedModules(data?.status, data?.subscription_plans?.allowed_modules);
     },
-    enabled: !!tenantId,
-    staleTime: 5 * 60_000,
+    staleTime: 60_000,
   });
-
-  // While loading show all features to avoid flash
-  const resolved = features ?? {
-    deadlines: true, documents: true, messages: true,
-    invoices: true, vat: true, payslips: true, submissions: true,
-  };
-
-  return <FeaturesCtx.Provider value={resolved}>{children}</FeaturesCtx.Provider>;
+  const resolvedRole = !loading && user && tenantId && userKind === "portal" ? role : null;
+  const modules = allowed && query.isSuccess && !query.isError ? query.data : null;
+  return <FeaturesCtx.Provider value={portalFeatureFlags(resolvedRole, modules)}>{children}</FeaturesCtx.Provider>;
 }
