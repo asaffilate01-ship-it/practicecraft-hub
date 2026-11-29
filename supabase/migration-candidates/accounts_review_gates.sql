@@ -201,3 +201,74 @@ RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path='' AS $$
  ) FROM public.accounts_periods p JOIN public.accounts_compliance_profiles f ON f.period_id=p.id AND f.tenant_id=p.tenant_id WHERE p.id=p_period AND p.tenant_id=p_tenant;
 $$;
 REVOKE ALL ON FUNCTION taxlounge_review_private.snapshot(uuid,uuid) FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION taxlounge_review_private.mark_prepared(p_period_id uuid)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+DECLARE tenant uuid:=public.get_user_tenant_id(auth.uid()); checks jsonb; snap jsonb;
+BEGIN
+ PERFORM taxlounge_review_private.editable_period(tenant,p_period_id,NULL,true);
+ checks:=taxlounge_review_private.preparation_checks(p_period_id);
+ IF NOT coalesce((checks->>'ready')::boolean,false) THEN RAISE EXCEPTION 'Accounts preparation is blocked: %',checks->'blockers'; END IF;
+ snap:=taxlounge_review_private.snapshot(p_period_id,tenant);
+ IF snap IS NULL THEN RAISE EXCEPTION 'Preparation snapshot unavailable'; END IF;
+ UPDATE public.accounts_compliance_profiles SET status='prepared',prepared_by_user_id=auth.uid(),prepared_at=now(),reviewed_by_user_id=NULL,reviewed_at=NULL,review_statement=NULL,locked_snapshot=NULL,updated_at=now() WHERE tenant_id=tenant AND period_id=p_period_id;
+ UPDATE public.accounts_periods SET status='review',updated_at=now() WHERE tenant_id=tenant AND id=p_period_id;
+ INSERT INTO public.accounts_compliance_events(tenant_id,period_id,event_type,actor_user_id,snapshot) VALUES(tenant,p_period_id,'prepared',auth.uid(),jsonb_build_object('source',snap,'checks',checks,'version',2));
+ RETURN checks;
+END;
+$$;
+REVOKE ALL ON FUNCTION taxlounge_review_private.mark_prepared(uuid) FROM PUBLIC,anon;
+GRANT EXECUTE ON FUNCTION taxlounge_review_private.mark_prepared(uuid) TO authenticated;
+CREATE OR REPLACE FUNCTION public.mark_accounts_prepared(p_period_id uuid)
+RETURNS jsonb LANGUAGE sql SECURITY INVOKER SET search_path='' AS $$ SELECT taxlounge_review_private.mark_prepared(p_period_id); $$;
+
+CREATE FUNCTION taxlounge_review_private.approve(p_period_id uuid,p_review_statement text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+DECLARE tenant uuid:=public.get_user_tenant_id(auth.uid()); p public.accounts_periods%ROWTYPE; f public.accounts_compliance_profiles%ROWTYPE; checks jsonb; snap jsonb; prepared jsonb;
+BEGIN
+ IF NOT coalesce(taxlounge_review_private.allowed(tenant,'review'),false) THEN RAISE EXCEPTION 'Independent accounts reviewer required' USING ERRCODE='42501'; END IF;
+ IF length(btrim(coalesce(p_review_statement,''))) NOT BETWEEN 12 AND 1000 THEN RAISE EXCEPTION 'Document the reviewer decision (12 to 1000 characters)'; END IF;
+ SELECT * INTO p FROM public.accounts_periods WHERE tenant_id=tenant AND id=p_period_id FOR UPDATE;
+ IF NOT FOUND OR p.status<>'review' THEN RAISE EXCEPTION 'Prepared accounting period unavailable' USING ERRCODE='42501'; END IF;
+ SELECT * INTO f FROM public.accounts_compliance_profiles WHERE tenant_id=tenant AND period_id=p_period_id FOR UPDATE;
+ IF NOT FOUND OR f.status<>'prepared' OR f.prepared_by_user_id IS NULL OR f.prepared_by_user_id=auth.uid() THEN RAISE EXCEPTION 'A different reviewer must review a prepared period'; END IF;
+ SELECT e.snapshot INTO prepared FROM public.accounts_compliance_events e WHERE e.tenant_id=tenant AND e.period_id=p_period_id AND e.event_type='prepared' AND e.actor_user_id=f.prepared_by_user_id ORDER BY e.created_at DESC,e.id DESC LIMIT 1;
+ snap:=taxlounge_review_private.snapshot(p_period_id,tenant);
+ IF snap IS NULL OR prepared->'version' IS DISTINCT FROM '2'::jsonb OR prepared->'source' IS DISTINCT FROM snap THEN RAISE EXCEPTION 'Prepared source changed or uses legacy review evidence. Reopen and prepare again'; END IF;
+ checks:=taxlounge_review_private.preparation_checks(p_period_id);
+ IF NOT coalesce((checks->>'ready')::boolean,false) THEN RAISE EXCEPTION 'Accounts approval is blocked: %',checks->'blockers'; END IF;
+ UPDATE public.accounts_compliance_profiles SET status='locked',reviewed_by_user_id=auth.uid(),reviewed_at=now(),review_statement=btrim(p_review_statement),locked_snapshot=jsonb_build_object('version',2,'source',snap,'checks',checks),reopened_by_user_id=NULL,reopened_at=NULL,reopen_reason=NULL,updated_at=now() WHERE tenant_id=tenant AND period_id=p_period_id;
+ INSERT INTO public.accounts_compliance_events(tenant_id,period_id,event_type,actor_user_id,reason,snapshot) VALUES(tenant,p_period_id,'locked',auth.uid(),btrim(p_review_statement),jsonb_build_object('version',2,'source',snap,'checks',checks));
+ RETURN jsonb_build_object('locked',true,'reviewed_at',now(),'checks',checks);
+END;
+$$;
+REVOKE ALL ON FUNCTION taxlounge_review_private.approve(uuid,text) FROM PUBLIC,anon;
+GRANT EXECUTE ON FUNCTION taxlounge_review_private.approve(uuid,text) TO authenticated;
+CREATE OR REPLACE FUNCTION public.approve_accounts_period(p_period_id uuid,p_review_statement text)
+RETURNS jsonb LANGUAGE sql SECURITY INVOKER SET search_path='' AS $$ SELECT taxlounge_review_private.approve(p_period_id,p_review_statement); $$;
+
+CREATE FUNCTION taxlounge_review_private.reopen(p_period_id uuid,p_reason text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+DECLARE tenant uuid:=public.get_user_tenant_id(auth.uid()); p public.accounts_periods%ROWTYPE; f public.accounts_compliance_profiles%ROWTYPE; previous jsonb;
+BEGIN
+ IF NOT coalesce(taxlounge_review_private.allowed(tenant,'review'),false) THEN RAISE EXCEPTION 'Accounts reviewer permission required' USING ERRCODE='42501'; END IF;
+ IF length(btrim(coalesce(p_reason,''))) NOT BETWEEN 12 AND 1000 THEN RAISE EXCEPTION 'Document the reopen reason (12 to 1000 characters)'; END IF;
+ SELECT * INTO p FROM public.accounts_periods WHERE tenant_id=tenant AND id=p_period_id FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Accounting period unavailable' USING ERRCODE='42501'; END IF;
+ SELECT * INTO f FROM public.accounts_compliance_profiles WHERE tenant_id=tenant AND period_id=p_period_id FOR UPDATE;
+ IF NOT FOUND OR f.status NOT IN ('prepared','locked') THEN RAISE EXCEPTION 'Only prepared or locked accounts can be reopened'; END IF;
+ -- Never reopen a filed/closed period via the ordinary accounting workflow.
+ IF p.status<>'review' THEN RAISE EXCEPTION 'Only a period under review can be reopened'; END IF;
+ previous:=coalesce(f.locked_snapshot,(SELECT e.snapshot FROM public.accounts_compliance_events e WHERE e.tenant_id=tenant AND e.period_id=p_period_id AND e.event_type='prepared' ORDER BY e.created_at DESC,e.id DESC LIMIT 1),'{}'::jsonb);
+ UPDATE public.accounts_compliance_profiles SET status='reopened',reopened_by_user_id=auth.uid(),reopened_at=now(),reopen_reason=btrim(p_reason),updated_at=now() WHERE tenant_id=tenant AND period_id=p_period_id;
+ UPDATE public.accounts_periods SET status='in_progress',updated_at=now() WHERE tenant_id=tenant AND id=p_period_id;
+ INSERT INTO public.accounts_compliance_events(tenant_id,period_id,event_type,actor_user_id,reason,snapshot) VALUES(tenant,p_period_id,'reopened',auth.uid(),btrim(p_reason),jsonb_build_object('previous_status',f.status,'previous_review',previous));
+ RETURN jsonb_build_object('reopened',true,'reopened_at',now());
+END;
+$$;
+REVOKE ALL ON FUNCTION taxlounge_review_private.reopen(uuid,text) FROM PUBLIC,anon;
+GRANT EXECUTE ON FUNCTION taxlounge_review_private.reopen(uuid,text) TO authenticated;
+CREATE OR REPLACE FUNCTION public.reopen_accounts_period(p_period_id uuid,p_reason text)
+RETURNS jsonb LANGUAGE sql SECURITY INVOKER SET search_path='' AS $$ SELECT taxlounge_review_private.reopen(p_period_id,p_reason); $$;
+REVOKE ALL ON FUNCTION public.mark_accounts_prepared(uuid),public.approve_accounts_period(uuid,text),public.reopen_accounts_period(uuid,text) FROM PUBLIC,anon;
+GRANT EXECUTE ON FUNCTION public.mark_accounts_prepared(uuid),public.approve_accounts_period(uuid,text),public.reopen_accounts_period(uuid,text) TO authenticated;
