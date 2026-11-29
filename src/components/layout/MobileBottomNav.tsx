@@ -1,9 +1,8 @@
 import { BookOpenCheck, FileSearch, LayoutDashboard, ListTodo, Users } from "lucide-react";
-import { NavLink } from "react-router-dom";
+import { Link,useLocation } from "react-router-dom";
 import { cn } from "@/lib/utils";
-import { usePermissions } from "@/hooks/usePermissions";
-import { usePracticeFeatures } from "@/practice/features/PracticeFeaturesProvider";
-import { buildStaffSession } from "@/practice/auth/staffSession";
+import { useWorkspaceNavigation } from "@/hooks/useWorkspaceNavigation";
+import {activeWorkspacePath} from "@/lib/practiceNavigation";
 import { visibleMobileNavigation, type MobileNavId } from "@/lib/mobileNavigation";
 
 const icons = {
@@ -15,10 +14,11 @@ const icons = {
 } satisfies Record<MobileNavId, typeof LayoutDashboard>;
 
 export function MobileBottomNav() {
-  const { can, role } = usePermissions();
-  const features = usePracticeFeatures();
-  const staff = buildStaffSession(role, null, null);
-  const items = visibleMobileNavigation({ can, features, role: staff.role });
+  const nav=useWorkspaceNavigation();
+  const location=useLocation();
+  const items=visibleMobileNavigation({can:nav.access.can,features:nav.access.features,role:nav.access.role}).filter(item=>nav.hasWorkspace(item.to));
+  const active=activeWorkspacePath(location.pathname,items.map(item=>item.to));
+  if(!items.length)return null;
 
   return (
     <nav className="mobile-safe-bottom fixed inset-x-0 bottom-0 z-40 border-t border-border/80 bg-card/95 px-2 pt-2 shadow-[0_-12px_30px_rgba(23,34,31,0.08)] backdrop-blur-xl md:hidden" aria-label="Primary navigation">
@@ -26,18 +26,18 @@ export function MobileBottomNav() {
         {items.map(item => {
           const Icon = icons[item.id];
           return (
-            <NavLink
+            <Link
               key={item.to}
               to={item.to}
-              end={item.to === "/"}
-              className={({ isActive }) => cn(
+              aria-current={active===item.to?"page":undefined}
+              className={cn(
                 "flex min-h-12 min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-xl px-1 text-[11px] font-medium text-muted-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                isActive && "bg-accent text-accent-foreground",
+                active===item.to && "bg-accent text-accent-foreground",
               )}
             >
               <Icon aria-hidden="true" className="h-[18px] w-[18px] shrink-0" />
               <span className="max-w-full truncate">{item.label}</span>
-            </NavLink>
+            </Link>
           );
         })}
       </div>
