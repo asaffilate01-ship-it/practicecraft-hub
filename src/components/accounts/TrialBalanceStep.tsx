@@ -4,6 +4,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { usePermissions } from "@/hooks/usePermissions";
 import { validateTrialBalance, statementTotals } from "@/lib/accountsDraftMath";
+import { isCutoffRow } from "@/lib/cutoffWorkpapers";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -357,15 +358,16 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
     }]);
   };
 
-  const removeRow = (idx: number) => onChange(entries.filter((_, i) => i !== idx));
+  const removeRow = (idx: number) => { if (!entries[idx] || entries[idx].id || isCutoffRow(entries[idx])) return; onChange(entries.filter((_, i) => i !== idx)); };
 
   const updateEntry = (idx: number, field: keyof TBEntry, value: any) => {
-    const next = [...entries];
-    (next[idx] as any)[field] = value;
-    onChange(next);
+    if (!entries[idx]) return;
+    if (isCutoffRow(entries[idx]) && ["account_code","account_type","adjustment_debit_pence","adjustment_credit_pence","adjustment_notes"].includes(field)) return;
+    onChange(entries.map((entry,i)=>i===idx?{...entry,[field]:value}:entry));
   };
 
   const selectAccount = (idx: number, acc: { code: string; name: string; account_type: string }) => {
+    if (!entries[idx] || isCutoffRow(entries[idx])) return;
     const next = [...entries];
     next[idx] = { ...next[idx], account_code: acc.code, account_name: acc.name, account_type: acc.account_type };
     onChange(next);
@@ -457,12 +459,12 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
                 {entries.map((entry, idx) => (
                   <TableRow key={idx} className="text-sm">
                     <TableCell className="p-1">
-                      <AccountCodeCell
+                      {isCutoffRow(entry)?<span className="text-xs font-medium" title="Controlled cut-off workpaper">{entry.account_code} · Cut-off</span>:<AccountCodeCell
                         value={entry.account_code}
                         onChange={(v) => updateEntry(idx, "account_code", v)}
                         onSelectAccount={(acc) => selectAccount(idx, acc)}
                         accounts={coaAccounts}
-                      />
+                      />}
                     </TableCell>
                     <TableCell className="p-1">
                       <Input className="h-8 text-xs" value={entry.account_name}
@@ -471,7 +473,7 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
                         onKeyDown={(e) => handleKeyDown(e, idx, 1)} />
                     </TableCell>
                     <TableCell className="p-1">
-                      <Select value={entry.account_type} onValueChange={(v) => updateEntry(idx, "account_type", v)}>
+                      <Select value={entry.account_type} disabled={isCutoffRow(entry)} onValueChange={(v) => updateEntry(idx, "account_type", v)}>
                         <SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger>
                         <SelectContent>
                           {ACCOUNT_TYPES.map(t => <SelectItem key={t} value={t} className="capitalize text-xs">{t}</SelectItem>)}
@@ -497,7 +499,7 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
                     {showAdj && <>
                       <TableCell className="p-1 bg-accent/10">
                         <Input className="h-8 text-xs text-right font-mono" type="number" step="0.01"
-                          data-tb-cell={`${idx}-5`}
+                          disabled={isCutoffRow(entry)} data-tb-cell={`${idx}-5`}
                           value={penceToStr(entry.adjustment_debit_pence)}
                           onChange={(e) => updateEntry(idx, "adjustment_debit_pence", strToPence(e.target.value))}
                           onKeyDown={(e) => handleKeyDown(e, idx, 5)}
@@ -505,7 +507,7 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
                       </TableCell>
                       <TableCell className="p-1 bg-accent/10">
                         <Input className="h-8 text-xs text-right font-mono" type="number" step="0.01"
-                          data-tb-cell={`${idx}-6`}
+                          disabled={isCutoffRow(entry)} data-tb-cell={`${idx}-6`}
                           value={penceToStr(entry.adjustment_credit_pence)}
                           onChange={(e) => updateEntry(idx, "adjustment_credit_pence", strToPence(e.target.value))}
                           onKeyDown={(e) => handleKeyDown(e, idx, 6)}
@@ -537,7 +539,7 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
                       </TableCell>
                     </>}
                     <TableCell className="p-1">
-                      <Button variant="ghost" size="sm" className="h-7 w-7 p-0" disabled={!!entry.id || importing} aria-label="Remove unsaved row" onClick={() => removeRow(idx)}>
+                      <Button variant="ghost" size="sm" className="h-7 w-7 p-0" disabled={!!entry.id || importing || isCutoffRow(entry)} aria-label="Remove unsaved row" onClick={() => removeRow(idx)}>
                         <Trash2 className="w-3.5 h-3.5 text-destructive" />
                       </Button>
                     </TableCell>
