@@ -13,7 +13,16 @@ describe("TaxLounge OCR intake safety", () => {
   });
   it("validates AI output BEFORE uploading and writing protected extraction records", () => {
     const api = readFileSync("supabase/functions/receipt-ocr/index.ts", "utf8");
-    const approval = api.indexOf("validateReceipt(JSON.parse");
+    const approval = api.indexOf("await extractReceipt(binding");
+    const provider = readFileSync("supabase/functions/_shared/receiptProvider.ts", "utf8");
+    expect(provider).toContain("validateReceipt(parsed)");
+    expect(api).not.toContain("ai.gateway.lovable.dev");
+    expect(api).not.toContain("LOVABLE_API_KEY");
+    expect(api).toContain("TAXLOUNGE_RECEIPT_OCR_CONNECTIONS_JSON");
+    expect(api).toContain("provider_consent");
+    expect(api).not.toContain(".remove([filePath])");
+    expect(api).not.toContain(".delete()");
+    expect(api).toContain("if (duplicateError)");
     const upload = api.indexOf(".upload(filePath, file");
     const save = api.indexOf('extractionWriter\n      .from("receipt_extractions")');
     expect(approval).toBeGreaterThan(0);
