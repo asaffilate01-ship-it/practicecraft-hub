@@ -45,8 +45,8 @@ export function EvidenceControlStep({ clientId, periodId, periodStart, periodEnd
       const periodFilters: Array<[string, string]> = [...clientFilters, ["period_id", periodId]];
       const [documents, priorAccounts, trialBalances, transactions, confirmedMatches, suggestedMatches, duplicates, controls] = await Promise.all([
         countQuery("documents", clientFilters),
-        countQuery("documents", [...clientFilters, ["folder_path", "/portal/prior_accounts"]]),
-        countQuery("documents", [...clientFilters, ["folder_path", "/portal/trial_balance"]]),
+        Promise.all(["/portal/prior_accounts","/staff/prior_accounts"].map(folder=>countQuery("documents",[...clientFilters,["folder_path",folder]]))).then(counts=>counts.reduce((n,c)=>n+c,0)),
+        Promise.all(["/portal/trial_balance","/staff/trial_balance"].map(folder=>countQuery("documents",[...clientFilters,["folder_path",folder]]))).then(counts=>counts.reduce((n,c)=>n+c,0)),
         (async () => {
           const { count, error } = await supabase
             .from("bank_transactions")
