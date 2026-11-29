@@ -6,7 +6,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Banknote, Printer, Mail, Download } from "lucide-react";
 import { toast } from "sonner";
 
-const fmt = (pence: number) => `£${(pence / 100).toFixed(2)}`;
+const fmt = (pence: number) => Number.isSafeInteger(pence) ? new Intl.NumberFormat("en-GB",{style:"currency",currency:"GBP"}).format(pence/100) : "—";
 
 /**
  * Moneysoft-style Payments Summary showing how much to pay each employee.
@@ -39,7 +39,7 @@ export function PaymentsSummary({ payslips, payRun, employees }: PaymentsSummary
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Card>
           <CardContent className="pt-4 pb-3 text-center">
             <div className="text-2xl font-bold">{payslips.length}</div>
@@ -61,29 +61,22 @@ export function PaymentsSummary({ payslips, payRun, employees }: PaymentsSummary
         <Card className="bg-primary/5 border-primary/30">
           <CardContent className="pt-4 pb-3 text-center">
             <div className="text-2xl font-bold text-primary">{fmt(totalNet)}</div>
-            <div className="text-xs text-muted-foreground">Total Net Payable</div>
+            <div className="text-xs text-muted-foreground">Recorded net pay</div>
           </CardContent>
         </Card>
       </div>
 
       <Card>
         <CardHeader className="pb-2">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle className="text-base flex items-center gap-2">
               <Banknote className="h-4 w-4" />
               Payments Summary — P{payRun?.tax_period} · {payRun?.pay_date ? new Date(payRun.pay_date).toLocaleDateString("en-GB") : ""}
             </CardTitle>
-            <div className="flex gap-2">
-              <Button variant="outline" size="sm" onClick={() => toast.success("BACS file generated")}>
-                <Download className="h-4 w-4 mr-1" /> Export BACS
-              </Button>
-              <Button variant="outline" size="sm" onClick={() => toast.success("Printing payments summary...")}>
-                <Printer className="h-4 w-4 mr-1" /> Print
-              </Button>
-            </div>
+            <span className="text-xs text-muted-foreground">Recorded amounts only; BACS export unavailable</span>
           </div>
         </CardHeader>
-        <CardContent className="p-0">
+        <CardContent className="overflow-x-auto">
           <Table>
             <TableHeader>
               <TableRow>
@@ -103,7 +96,7 @@ export function PaymentsSummary({ payslips, payRun, employees }: PaymentsSummary
                     <Badge variant="outline" className="text-xs uppercase">{ps.payment_method}</Badge>
                   </TableCell>
                   <TableCell className="font-mono text-sm">{ps.sort_code ? `${ps.sort_code.slice(0,2)}-${ps.sort_code.slice(2,4)}-${ps.sort_code.slice(4)}` : "—"}</TableCell>
-                  <TableCell className="font-mono text-sm">{ps.account_number || "—"}</TableCell>
+                  <TableCell className="font-mono text-sm">{ps.account_number ? "••••" + String(ps.account_number).slice(-4) : "—"}</TableCell>
                   <TableCell className="text-sm">{ps.account_name}</TableCell>
                   <TableCell className="text-right font-mono font-semibold">{fmt(ps.net_pence)}</TableCell>
                 </TableRow>
