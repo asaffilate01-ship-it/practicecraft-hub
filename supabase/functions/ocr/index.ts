@@ -1,237 +1,112 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+import { AccessError, requireStaff, requirePermissions, requireClient, uuid } from "../_shared/access.ts";
+import { assertFinancialPdfSource, extractFinancialPdf, financialPdfBinding, MAX_FINANCIAL_PDF_BYTES, PDF_SCHEMA } from "../_shared/financialPdf.ts";
 
-const corsHeaders = {
+const headers = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers":
-    "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
+  "Content-Type":"application/json",
+  "Cache-Control":"no-store",
 };
+const json=(data:unknown,status=200)=>new Response(JSON.stringify(data),{status,headers});
+async function boundedBody(req:Request){
+  if(!req.body)throw new AccessError("JSON body required.",400);
+  const reader=req.body.getReader();
+  const decoder=new TextDecoder();
+  let size=0,text="";
+  try{
+    for(;;){
+      const part=await reader.read();
+      if(part.done)break;
+      size+=part.value.byteLength;
+      if(size>2048){await reader.cancel();throw new AccessError("Request too large.",413);}
+      text+=decoder.decode(part.value,{stream:true});
+    }
+    text+=decoder.decode();
+    return JSON.parse(text);
+  }catch(e){if(e instanceof AccessError)throw e;throw new AccessError("Invalid request.",400);}
+  finally{reader.releaseLock();}
+}
 
-Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { headers: corsHeaders });
-  }
-
-  const authHeader = req.headers.get("Authorization");
-  if (!authHeader?.startsWith("Bearer ")) {
-    return json({ error: "Unauthorized" }, 401);
-  }
-
-  const supabase = createClient(
-    Deno.env.get("SUPABASE_URL")!,
-    Deno.env.get("SUPABASE_ANON_KEY")!,
-    { global: { headers: { Authorization: authHeader } } }
-  );
-
-  const token = authHeader.replace("Bearer ", "");
-  const { data: claimsData, error: claimsError } = await supabase.auth.getClaims(token);
-  if (claimsError || !claimsData?.claims) {
-    return json({ error: "Unauthorized" }, 401);
-  }
-
-  const userId = claimsData.claims.sub;
-  const url = new URL(req.url);
-  const pathParts = url.pathname.split("/").filter(Boolean);
-  const subPath = pathParts.slice(1).join("/"); // after "ocr"
-
-  try {
-    // GET /ocr/jobs - list OCR jobs
-    if (req.method === "GET" && subPath === "jobs") {
-      const clientId = url.searchParams.get("clientId");
-      const status = url.searchParams.get("status");
-
-      let query = supabase
-        .from("ocr_jobs")
-        .select("*, document:documents(filename, mime_type), client:clients(legal_name)")
-        .order("created_at", { ascending: false });
-
-      if (clientId) query = query.eq("client_id", clientId);
-      if (status) query = query.eq("status", status);
-
-      const { data, error } = await query;
-      if (error) throw error;
-      return json(data);
+Deno.serve(async(req)=>{
+  if(req.method==="OPTIONS")return new Response(null,{headers});
+  try{
+    const auth=req.headers.get("Authorization");
+    if(!auth?.startsWith("Bearer "))throw new AccessError("Authentication required.",401);
+    const token=auth.slice(7);
+    const db=createClient(Deno.env.get("SUPABASE_URL")??"",Deno.env.get("SUPABASE_ANON_KEY")??Deno.env.get("SUPABASE_PUBLISHABLE_KEY")??"",{global:{headers:{Authorization:auth}},auth:{persistSession:false}});
+    const actor=await requireStaff(db,token);
+    const url=new URL(req.url);
+    const subPath=url.pathname.split("/").filter(Boolean).slice(1).join("/");
+    if(req.method==="POST"&&subPath==="financial-pdf/preview"){
+      await requirePermissions(db,actor,["documents.view","accounts.view","accounts.prepare","ocr.view"]);
+      const input=await boundedBody(req);
+      if(!input||typeof input!=="object"||Array.isArray(input)||Object.keys(input).length!==4||
+         typeof input.clientId!=="string"||!uuid.test(input.clientId)||typeof input.documentId!=="string"||!uuid.test(input.documentId)||
+         typeof input.updatedAt!=="string"||input.updatedAt.length>60||input.providerConsent!=="openai_financial_pdf_v1")throw new AccessError("Confirm the source document and approved PDF provider.",400);
+      const clientId=input.clientId,documentId=input.documentId;
+      await requireClient(db,actor.tenantId,clientId);
+      const columns="id,tenant_id,client_id,document_type,folder_path,mime_type,size_bytes,status,storage_path,updated_at" as const;
+      const source=await db.from("documents").select(columns).eq("tenant_id",actor.tenantId).eq("client_id",clientId).eq("id",documentId).single();
+      if(source.error||!source.data||source.data.updated_at!==input.updatedAt)throw new AccessError("Document changed or unavailable.",409);
+      assertFinancialPdfSource(source.data,actor.tenantId,clientId,documentId);
+      // This approval is separate from the receipt-only provider binding.
+      const binding=financialPdfBinding(Deno.env.get("TAXLOUNGE_FINANCIAL_PDF_CONNECTIONS_JSON"),actor.tenantId);
+      const downloaded=await db.storage.from("client-documents").download(source.data.storage_path);
+      if(downloaded.error||!downloaded.data||downloaded.data.size!==source.data.size_bytes||downloaded.data.size>MAX_FINANCIAL_PDF_BYTES)throw new AccessError("Source PDF could not be verified.",409);
+      const bytes=new Uint8Array(await downloaded.data.arrayBuffer());
+      const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),b=>b.toString(16).padStart(2,"0")).join("");
+      const before=await requireStaff(db,token);
+      if(before.userId!==actor.userId||before.tenantId!==actor.tenantId)throw new AccessError("Practice context changed.",403);
+      await requirePermissions(db,before,["documents.view","accounts.view","accounts.prepare","ocr.view"]);
+      const result=await extractFinancialPdf(binding,bytes);
+      const after=await requireStaff(db,token);
+      if(after.userId!==actor.userId||after.tenantId!==actor.tenantId)throw new AccessError("Practice context changed.",403);
+      await requirePermissions(db,after,["documents.view","accounts.view","accounts.prepare","ocr.view"]);
+      const fresh=await db.from("documents").select(columns).eq("tenant_id",actor.tenantId).eq("client_id",clientId).eq("id",documentId).single();
+      if(fresh.error||!fresh.data||JSON.stringify(fresh.data)!==JSON.stringify(source.data))throw new AccessError("Source changed during extraction. Review the current document.",409);
+      // Read-only workpaper; model output never creates or changes any record.
+      return json({source:{documentId,clientId,updatedAt:source.data.updated_at,sha256:hash},extraction:result.extraction,provenance:{provider:"openai",model:result.model,responseId:result.responseId,approvalRef:binding.approvalRef,schema:PDF_SCHEMA,advisoryOnly:true}});
     }
 
-    // GET /ocr/jobs/:jobId - get single job
-    const jobMatch = subPath.match(/^jobs\/([^/]+)$/);
-    if (req.method === "GET" && jobMatch) {
-      const { data, error } = await supabase
-        .from("ocr_jobs")
-        .select("*, document:documents(filename, mime_type, storage_path), extraction:receipt_extractions(*)")
-        .eq("id", jobMatch[1])
-        .single();
-
-      if (error) throw error;
-      return json(data);
+    // Keep the legacy inspection routes but never accept caller-defined
+    // accounting lines or perform the old non-transactional journal writes.
+    await requirePermissions(db,actor,["documents.view","ledger.view","ocr.view"]);
+    if(req.method==="POST"&&/^ledger\/suggestions\/[^/]+\/(approve|reject)$/.test(subPath)){
+      return json({error:"Legacy suggestion mutations are retired. Use the supervised receipt review queue or reconcile the historical record manually.",reviewPath:"/receipt-reviews"},410);
     }
-
-    // GET /ledger/suggestions - list suggestions
-    if (req.method === "GET" && subPath === "ledger/suggestions") {
-      const status = url.searchParams.get("status");
-      const clientId = url.searchParams.get("clientId");
-
-      let query = supabase
-        .from("ledger_suggestions")
-        .select("*, document:documents(filename), client:clients(legal_name), extraction:receipt_extractions(supplier_name, receipt_date, total_gross_pence)")
-        .order("created_at", { ascending: false });
-
-      if (status) query = query.eq("status", status);
-      if (clientId) query = query.eq("client_id", clientId);
-
-      const { data, error } = await query;
-      if (error) throw error;
-      return json(data);
+    const clientId=url.searchParams.get("clientId");
+    if(clientId)await requireClient(db,actor.tenantId,clientId);
+    const status=url.searchParams.get("status");
+    if(status&&(!/^[a-z_]{1,40}$/.test(status)))throw new AccessError("Invalid status filter.",400);
+    if(req.method==="GET"&&subPath==="jobs"){
+      let query=db.from("ocr_jobs").select("id,tenant_id,client_id,document_id,provider,status,attempt_count,created_at,updated_at").eq("tenant_id",actor.tenantId);
+      if(clientId)query=query.eq("client_id",clientId);
+      if(status)query=query.eq("status",status);
+      const result=await query.order("created_at",{ascending:false}).limit(100);
+      if(result.error)throw new AccessError("OCR history unavailable.",503);
+      return json(result.data);
     }
-
-    // POST /ledger/suggestions/:id/approve
-    const approveMatch = subPath.match(/^ledger\/suggestions\/([^/]+)\/approve$/);
-    if (req.method === "POST" && approveMatch) {
-      const suggestionId = approveMatch[1];
-      const body = req.headers.get("content-length") !== "0" ? await req.json().catch(() => ({})) : {};
-
-      // Get suggestion
-      const { data: suggestion, error: sugErr } = await supabase
-        .from("ledger_suggestions")
-        .select("*")
-        .eq("id", suggestionId)
-        .single();
-
-      if (sugErr || !suggestion) return json({ error: "Suggestion not found" }, 404);
-      if (suggestion.status !== "suggested") return json({ error: "Already processed" }, 400);
-
-      const lines = body.overrideLines || suggestion.lines_json;
-
-      // Get profile for tenant_id
-      const { data: prof } = await supabase
-        .from("profiles")
-        .select("tenant_id")
-        .eq("id", userId)
-        .single();
-      if (!prof) return json({ error: "Profile not found" }, 404);
-
-      if (!Array.isArray(lines) || lines.length === 0) {
-        return json({ error: "At least one reviewed debit line is required" }, 400);
-      }
-      const bankAccountId = body.bankAccountId || body.bank_account_id || lines[0]?.bank_account_id;
-      if (!bankAccountId) {
-        return json({ error: "Select the bank or cash account used for payment before posting" }, 400);
-      }
-      const { data: bankAccount } = await supabase
-        .from("chart_of_accounts")
-        .select("id, account_type")
-        .eq("id", bankAccountId)
-        .eq("tenant_id", prof.tenant_id)
-        .eq("is_active", true)
-        .maybeSingle();
-      if (!bankAccount || bankAccount.account_type !== "asset") {
-        return json({ error: "The balancing account must be an active bank or cash asset account" }, 400);
-      }
-
-      // Create journal entry
-      const { data: journal, error: journalErr } = await supabase
-        .from("journal_entries")
-        .insert({
-          tenant_id: prof!.tenant_id,
-          client_id: suggestion.client_id,
-          narration: `Receipt: ${suggestion.document_id}`,
-          reference: `OCR-${suggestion.extraction_id || suggestion.id}`,
-          created_by: userId,
-          is_posted: false,
-        })
-        .select()
-        .single();
-
-      if (journalErr) throw journalErr;
-
-      // Create journal lines from suggestion lines
-      const journalLines = [];
-      for (const line of lines) {
-        const accountId = line.account_id || line.coa_id;
-        const debit = Number(line.net_pence || line.gross_pence || 0) / 100;
-        if (!accountId || !Number.isFinite(debit) || debit <= 0) {
-          await supabase.from("journal_entries").delete().eq("id", journal.id);
-          return json({ error: "Every reviewed line needs an account and positive amount" }, 400);
-        }
-        journalLines.push({
-          journal_entry_id: journal.id,
-          account_id: accountId,
-          debit,
-          credit: 0,
-          description: line.description || "Receipt expense",
-        });
-      }
-      const totalDebit = journalLines.reduce((sum: number, line: { debit: number }) => sum + line.debit, 0);
-      journalLines.push({
-        journal_entry_id: journal.id,
-        account_id: bankAccount.id,
-        debit: 0,
-        credit: totalDebit,
-        description: "Payment",
-      });
-
-      const { error: linesError } = await supabase.from("journal_lines").insert(journalLines);
-      if (linesError) {
-        await supabase.from("journal_entries").delete().eq("id", journal.id);
-        throw linesError;
-      }
-      const { error: postError } = await supabase.from("journal_entries").update({ is_posted: true }).eq("id", journal.id);
-      if (postError) throw postError;
-
-      // Update suggestion
-      await supabase
-        .from("ledger_suggestions")
-        .update({
-          status: "posted",
-          approved_by_user_id: userId,
-          approved_at: new Date().toISOString(),
-          posted_journal_id: journal.id,
-        })
-        .eq("id", suggestionId);
-
-      // Audit log
-      await supabase.from("event_logs").insert({
-        tenant_id: prof!.tenant_id,
-        event_type: "ledger_suggestion_posted",
-        source: "user",
-        actor_user_id: userId,
-        client_id: suggestion.client_id,
-        payload_json: { suggestionId, journalId: journal.id },
-      });
-
-      return json({ success: true, journalId: journal.id });
+    const job=subPath.match(/^jobs\/([^/]+)$/);
+    if(req.method==="GET"&&job){
+      if(!uuid.test(job[1]))throw new AccessError("Invalid job ID.",400);
+      let query=db.from("ocr_jobs").select("id,tenant_id,client_id,document_id,provider,status,attempt_count,created_at,updated_at").eq("tenant_id",actor.tenantId).eq("id",job[1]);
+      if(clientId)query=query.eq("client_id",clientId);
+      const result=await query.maybeSingle();
+      if(result.error||!result.data)throw new AccessError("OCR record unavailable.",404);
+      return json(result.data);
     }
-
-    // POST /ledger/suggestions/:id/reject
-    const rejectMatch = subPath.match(/^ledger\/suggestions\/([^/]+)\/reject$/);
-    if (req.method === "POST" && rejectMatch) {
-      const suggestionId = rejectMatch[1];
-      const body = req.headers.get("content-length") !== "0" ? await req.json().catch(() => ({})) : {};
-
-      const { error } = await supabase
-        .from("ledger_suggestions")
-        .update({
-          status: "rejected",
-          reason: body.reason || null,
-          approved_by_user_id: userId,
-          approved_at: new Date().toISOString(),
-        })
-        .eq("id", suggestionId)
-        .eq("status", "suggested");
-
-      if (error) throw error;
-      return json({ success: true });
+    if(req.method==="GET"&&subPath==="ledger/suggestions"){
+      let query=db.from("ledger_suggestions").select("id,tenant_id,client_id,document_id,extraction_id,status,posted_journal_id,created_at,updated_at").eq("tenant_id",actor.tenantId);
+      if(clientId)query=query.eq("client_id",clientId);
+      if(status)query=query.eq("status",status);
+      const result=await query.order("created_at",{ascending:false}).limit(100);
+      if(result.error)throw new AccessError("Suggestion history unavailable.",503);
+      return json(result.data);
     }
-
-    return json({ error: "Not found" }, 404);
-  } catch (err) {
-    console.error("OCR/Ledger error:", err);
-    return json({ error: err.message || "Internal error" }, 500);
+    return json({error:"Not found."},404);
+  }catch(error){
+    console.error("OCR request failed",error instanceof AccessError?error.status:500);
+    return json({error:error instanceof AccessError?error.message:"OCR request unavailable."},error instanceof AccessError?error.status:500);
   }
 });
-
-function json(data: unknown, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { ...corsHeaders, "Content-Type": "application/json" },
-  });
-}
