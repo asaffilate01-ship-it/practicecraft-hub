@@ -550,7 +550,7 @@ export default function AccountsIntelligence() {
                   </>}
                 </CardContent>
               </Card>
-            </TabsContent>TabsContent>
+            </TabsContent>
           </Tabs>
         </>
       )}
