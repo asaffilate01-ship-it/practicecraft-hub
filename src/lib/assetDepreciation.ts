@@ -15,7 +15,7 @@ export type AssetCalculation = {
 /** Explicit daily policy: actual days in each calendar year, from available-for-use
  * inclusive to disposal exclusive. Draft only; no tax allowances are inferred. */
 export function calculateAsset(asset: FixedAsset, start: string, end: string): AssetCalculation {
-  if (!validAccountingDate(start) || !validAccountingDate(end) || end < start || day(end) - day(start) > 3660 * DAY) throw new Error("Invalid accounting period");
+  if (!validAccountingDate(start) || !validAccountingDate(end) || end < start || start < "1900-01-01" || end > "9998-12-31" || day(end) - day(start) > 3660 * DAY) throw new Error("Invalid accounting period");
   if (!asset.description.trim() || !validAccountingDate(asset.acquisitionDate) || !asset.availableForUseDate || !validAccountingDate(asset.availableForUseDate) || asset.availableForUseDate < asset.acquisitionDate) throw new Error("Record the asset description, acquisition and available-for-use dates");
   if (asset.acquisitionDate > end) throw new Error("Acquisition is after the accounting period");
   if (![asset.costPence, asset.residualPence, asset.bfDepreciationPence, asset.disposalPence].every(money) || asset.costPence <= 0 || asset.residualPence > asset.costPence || asset.bfDepreciationPence > asset.costPence - asset.residualPence) throw new Error("Check cost, residual value and brought-forward depreciation");
