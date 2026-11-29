@@ -1,7 +1,8 @@
 import { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import { usePermissions } from "@/hooks/usePermissions";
-import { parsePence, inspectQuickEntryLines } from "@/lib/quickEntry";
+import { inspectQuickEntryLines } from "@/lib/quickEntry";
+import { accountsWorkspaceLink, buildManualJournal, validAccountingDate, londonAccountingDate } from "@/lib/bookkeepingHandoff";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
@@ -15,7 +16,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Plus, BookOpen, Trash2, Check, Upload, Camera, Save } from "lucide-react";
+import { Plus, BookOpen, Trash2, Camera } from "lucide-react";
 import { toast } from "sonner";
 import { ReceiptUploader } from "@/components/bookkeeping/ReceiptUploader";
 import { AnomalyDetectionPanel } from "@/components/intelligence/AnomalyDetectionPanel";
@@ -48,7 +49,7 @@ export default function Bookkeeping() {
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [showAddJournal, setShowAddJournal] = useState(false);
   const [accountForm, setAccountForm] = useState({ code: "", name: "", account_type: "expense" });
-  const [journalForm, setJournalForm] = useState({ entry_date: new Date().toISOString().split("T")[0], reference: "", narration: "", client_id: "" });
+  const [journalForm, setJournalForm] = useState({ entry_date: londonAccountingDate(), reference: "", narration: "", client_id: "" });
   const [selectedPeriodId, setSelectedPeriodId] = useState<string>("");
   const [journalLines, setJournalLines] = useState<{ account_id: string; debit: string; credit: string; description: string }[]>([
     { account_id: "", debit: "", credit: "", description: "" },
@@ -58,7 +59,7 @@ export default function Bookkeeping() {
   useEffect(() => {
     setSelectedPeriodId("");
     setShowAddJournal(false);
-    setJournalForm({ entry_date: new Date().toISOString().slice(0,10), reference: "", narration: "", client_id: selectedClientId ?? "" });
+    setJournalForm({ entry_date: londonAccountingDate(), reference: "", narration: "", client_id: selectedClientId ?? "" });
     setJournalLines([{account_id:"", debit:"",credit:"",description:""},{account_id:"",debit:"",credit:"",description:""}]);
   }, [tenantId, user?.id, selectedClientId]);
   const { data: accounts = [], isLoading: loadingAccounts, isError: accountsError, refetch: refetchAccounts } = useQuery({
@@ -83,7 +84,7 @@ export default function Bookkeeping() {
     enabled: allowed,
   });
 
-  const { data: clients = [] } = useQuery({
+  const { data: clients = [], isSuccess: clientsReady, isError: clientsError } = useQuery({
     queryKey: ["bookkeeping-client-options", tenantId, user?.id, selectedClientId, allowed],
     queryFn: async () => {
       let q = supabase.from("clients").select("id, legal_name").eq("tenant_id", tenantId!);
@@ -96,7 +97,7 @@ export default function Bookkeeping() {
   });
 
   // Periods for selected client (for standalone TB entry)
-  const { data: clientPeriods = [] } = useQuery({
+  const { data: clientPeriods = [], isError: periodsError, isLoading: periodsLoading, refetch: refetchPeriods } = useQuery({
     queryKey: ["client-periods-tb", tenantId, user?.id, selectedClientId, allowed],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -133,14 +134,10 @@ export default function Bookkeeping() {
 
   const addJournal = useMutation({
     mutationFn: async () => {
-      if (!canEdit || !tenantId || !user || accountsError || !clients.some(c => c.id === journalForm.client_id) || (selectedClientId && journalForm.client_id !== selectedClientId)) throw new Error("Choose an authorised client and accounts");
+      if (!canEdit || !tenantId || !user || accountsError || !clientsReady || clientsError || !clients.some(c => c.id === journalForm.client_id) || (selectedClientId && journalForm.client_id !== selectedClientId)) throw new Error("Choose an authorised client and accounts");
       const date = journalForm.entry_date;
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0,10) !== date) throw new Error("Enter a valid journal date");
-      const lines = journalLines.filter(l => l.account_id || l.debit.trim() || l.credit.trim() || l.description.trim()).map(l => {
-        if (!accounts.some(a => a.id === l.account_id && a.is_active)) throw new Error("Choose an active ledger account for every line");
-        return { account_id: l.account_id, debit: (l.debit.trim() ? parsePence(l.debit) : 0) / 100, credit: (l.credit.trim() ? parsePence(l.credit) : 0) / 100, description: l.description.trim() || null };
-      });
-      if (inspectQuickEntryLines(lines).status !== "balanced") throw new Error("A journal requires two or more valid lines and exactly equal debits and credits");
+      if (!validAccountingDate(date)) throw new Error("Enter a valid journal date");
+      const lines = buildManualJournal(journalLines, new Set(accounts.filter(a => a.is_active).map(a => a.id)));
       const identity = await supabase.auth.getUser();
       if (identity.error || identity.data.user?.id !== user.id) throw new Error("Your session has changed");
       const { data: entry, error: entryError } = await supabase.from("journal_entries").insert({
@@ -154,7 +151,7 @@ export default function Bookkeeping() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["journal_entries"] });
       setShowAddJournal(false);
-      setJournalForm({ entry_date: new Date().toISOString().split("T")[0], reference: "", narration: "", client_id: "" });
+      setJournalForm({ entry_date: londonAccountingDate(), reference: "", narration: "", client_id: "" });
       setJournalLines([{ account_id: "", debit: "", credit: "", description: "" }, { account_id: "", debit: "", credit: "", description: "" }]);
       toast.success("Balanced journal draft created; not posted");
     },
@@ -170,13 +167,13 @@ export default function Bookkeeping() {
   };
 
   if (!allowed) return <Card><CardContent className="p-6" role="status">{loading ? "Checking bookkeeping access…" : "Bookkeeping access unavailable."}</CardContent></Card>;
-  const period = clientPeriods.find(p => p.id === selectedPeriodId);
+  const period = !periodsError ? clientPeriods.find(p => p.id === selectedPeriodId) : undefined;
   return (
     <div className="space-y-6">
       <WorkspacePageHeader eyebrow="Records and ledgers" title="Bookkeeping" description="Double-entry ledger, chart of accounts, journals, evidence capture and trial balance." />
 
       <Card className="workspace-panel"><CardContent className="space-y-3 p-4"><div><h2 className="font-semibold">Daily bookkeeping workspace</h2><p className="text-sm text-muted-foreground">{selectedClientId ? `Client: ${selectedClientName || "Selected client"}` : "Select a client for receipt intake, bank imports and accounts handoff."}</p></div><div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">{[
-        {to:"/receipt-reviews",label:"Receipt review",module:"ledger"}, {to:"/bank-feeds",label:"Bank reconciliation",module:"ledger"}, {to:"/invoice-entry",label:"Quick invoice entry",module:"ledger"}, {to:selectedClientId ? `/accounts?client=${selectedClientId}` : "/accounts",label:"Accounts production",module:"accounts"}
+        {to:"/receipt-reviews",label:"Receipt review",module:"ledger"}, {to:"/bank-feeds",label:"Bank reconciliation",module:"ledger"}, {to:"/invoice-entry",label:"Quick invoice entry",module:"ledger"}, {to:selectedClientId ? accountsWorkspaceLink(selectedClientId) : "/accounts",label:"Accounts production",module:"accounts"}
       ].filter(item=>can(item.module,"view")).map(item=><Button key={item.to} asChild variant="outline" className="min-h-11"><Link to={item.to}>{item.label}</Link></Button>)}</div></CardContent></Card>
       <Tabs defaultValue="journals">
         <TabsList className="w-full justify-start overflow-x-auto">
@@ -285,9 +282,9 @@ export default function Bookkeeping() {
         <TabsContent value="trial-balance" className="mt-4 space-y-4">
           <Card><CardHeader><CardTitle className="text-base">Trial balance handoff</CardTitle><CardDescription>One accounting period, one controlled trial balance. The accounts workspace preserves saved rows and handles comparatives and review.</CardDescription></CardHeader>
             <CardContent className="space-y-3">
-              {!selectedClientId ? <p>Select a client from the workspace selector.</p> : !can("accounts","view") ? <p>Ask an authorised accountant to open the trial balance.</p> : <>
+              {!selectedClientId ? <p>Select a client from the workspace selector.</p> : !can("accounts","view") ? <p>Ask an authorised accountant to open the trial balance.</p> : periodsError ? <div role="alert">Accounting periods unavailable. <Button variant="outline" onClick={() => void refetchPeriods()}>Retry</Button></div> : periodsLoading ? <p role="status">Loading accounting periods…</p> : <>
                 <Label>Accounting period</Label><Select value={selectedPeriodId} onValueChange={setSelectedPeriodId}><SelectTrigger className="w-full sm:max-w-md"><SelectValue placeholder="Choose an accounting period" /></SelectTrigger><SelectContent>{clientPeriods.map(p => <SelectItem key={p.id} value={p.id}>{p.period_start} – {p.period_end} · {p.status}</SelectItem>)}</SelectContent></Select>
-                {period ? <Button asChild className="min-h-11"><Link to={`/accounts?client=${selectedClientId}&period=${period.id}&step=tb`}>Open trial balance workpaper</Link></Button> : <Button asChild variant="outline"><Link to={`/accounts?client=${selectedClientId}`}>View or create accounting periods</Link></Button>}
+                {period ? <Button asChild className="min-h-11"><Link to={accountsWorkspaceLink(selectedClientId, period.id, "tb")}>Open trial balance workpaper</Link></Button> : <Button asChild variant="outline"><Link to={accountsWorkspaceLink(selectedClientId)}>View or create accounting periods</Link></Button>}
               </>}
             </CardContent>
           </Card>
