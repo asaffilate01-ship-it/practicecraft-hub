@@ -1,8 +1,10 @@
-import { AccessError, requireStaff, requirePermissions, requireClient, validateReceipt } from "../_shared/access.ts";
+import { AccessError, requireStaff, requirePermissions, requireClient } from "../_shared/access.ts";
+import { receiptBinding, matchesReceiptImage, extractReceipt } from "../_shared/receiptProvider.ts";
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
+  "Cache-Control": "no-store",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
 };
 
@@ -21,7 +23,7 @@ Deno.serve(async (req) => {
     );
     const actor = await requireStaff(supabase, token);
     const userData = { user: { id: actor.userId } };
-    const LOVABLE_API_KEY = Deno.env.get("LOVABLE_API_KEY");
+
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
     if (!serviceRoleKey) throw new AccessError("Receipt extraction writer is unavailable", 503);
     // The user-scoped client above remains authoritative for permissions, source
@@ -32,156 +34,54 @@ Deno.serve(async (req) => {
       { auth: { persistSession: false, autoRefreshToken: false } },
     );
 
+    const length = req.headers.get("Content-Length");
+    if(length && (!/^\d+$/.test(length) || Number(length)>11*1024*1024))throw new AccessError("Receipt request exceeds size limit.",413);
     const formData = await req.formData();
     const file = formData.get("file") as File;
     const clientId = formData.get("client_id") as string;
 
-    if (!file || !clientId) throw new Error("file and client_id required");
+    if (!file || !clientId || formData.getAll("file").length!==1 || formData.getAll("client_id").length!==1) throw new AccessError("One file and one client ID are required.",400);
 
     await requirePermissions(supabase, actor, ["documents.upload", "ledger.view", "ocr.view"]);
     await requireClient(supabase, actor.tenantId, clientId);
     if (!(file instanceof File) || !["image/jpeg", "image/png", "image/webp"].includes(file.type)
       || file.size === 0 || file.size > 10 * 1024 * 1024) throw new AccessError("Use a JPEG, PNG or WebP receipt up to 10 MB", 400);
-    if (!LOVABLE_API_KEY) throw new AccessError("AI provider is not configured", 503);
+    const binding = receiptBinding(Deno.env.get("TAXLOUNGE_RECEIPT_OCR_CONNECTIONS_JSON"),actor.tenantId);
 
     const arrayBuffer = await file.arrayBuffer();
+    if (!matchesReceiptImage(new Uint8Array(arrayBuffer),file.type)) throw new AccessError("Receipt image format is invalid.",400);
     const digest = await crypto.subtle.digest("SHA-256", arrayBuffer);
     const sha256 = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-    const { data: duplicate } = await supabase
+    const { data: duplicate, error: duplicateError } = await supabase
       .from("document_fingerprints")
       .select("document_id")
       .eq("tenant_id", actor.tenantId)
       .eq("client_id", clientId)
       .eq("sha256", sha256)
-      .maybeSingle();
-    if (duplicate) {
+      .limit(1);
+    if (duplicateError) throw new AccessError("Duplicate evidence check unavailable; no provider request was made.",503);
+    if (duplicate.length) {
       return new Response(JSON.stringify({ error: "This receipt is an exact duplicate of a document already uploaded for this client." }), {
         status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
 
-    // Convert file to base64 for AI vision
-    const bytes = new Uint8Array(arrayBuffer);
-    let binary = "";
-    for (let offset = 0; offset < bytes.length; offset += 32768) {
-      binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
-    }
-    const base64 = btoa(binary);
-    const mediaType = file.type || "image/jpeg";
-
-    // Get chart of accounts for mapping
-    const { data: accounts } = await supabase
-      .from("chart_of_accounts")
-      .select("id, code, name, account_type")
-      .eq("tenant_id", actor.tenantId)
-      .eq("is_active", true)
-      .order("code");
-
-    const accountList = (accounts || [])
-      .filter(a => a.account_type === "expense" || a.account_type === "asset")
-      .map(a => `${a.code} - ${a.name} (${a.account_type})`)
-      .join("\n");
-
-    // Call Lovable AI with vision to extract receipt data
-    const aiResponse = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
-      method: "POST",
-      signal: AbortSignal.timeout(45000),
-      headers: {
-        Authorization: `Bearer ${LOVABLE_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "google/gemini-2.5-flash",
-        messages: [
-          {
-            role: "system",
-            content: `You are a UK accounting receipt extraction assistant. Extract structured data from receipt images and match expenses to the provided chart of accounts.`
-          },
-          {
-            role: "user",
-            content: [
-              {
-                type: "image_url",
-                image_url: { url: `data:${mediaType};base64,${base64}` }
-              },
-              {
-                type: "text",
-                text: `Extract data from this receipt. Chart of Accounts for matching:\n${accountList}`
-              }
-            ]
-          }
-        ],
-        tools: [{
-          type: "function",
-          function: {
-            name: "extract_receipt",
-            description: "Extract structured receipt data",
-            parameters: {
-              type: "object",
-              properties: {
-                supplier_name: { type: "string" },
-                invoice_number: { type: "string" },
-                receipt_date: { type: "string", description: "ISO date YYYY-MM-DD" },
-                currency: { type: "string", description: "e.g. GBP" },
-                subtotal_pence: { type: "number" },
-                vat_pence: { type: "number" },
-                total_pence: { type: "number" },
-                vat_rate: { type: "number", description: "e.g. 20 for 20%" },
-                payment_method: { type: "string" },
-                suggested_account_code: { type: "string", description: "Best matching account code from COA" },
-                line_items: {
-                  type: "array",
-                  items: {
-                    type: "object",
-                    properties: {
-                      description: { type: "string" },
-                      quantity: { type: "number" },
-                      unit_price_pence: { type: "number" },
-                      total_pence: { type: "number" }
-                    },
-                    required: ["description", "total_pence"],
-                    additionalProperties: false
-                  }
-                },
-                confidence: { type: "string", enum: ["high", "medium", "low"] }
-              },
-              required: ["supplier_name", "currency", "total_pence", "confidence"],
-              additionalProperties: false
-            }
-          }
-        }],
-        tool_choice: { type: "function", function: { name: "extract_receipt" } }
-      }),
-    });
-
-    if (!aiResponse.ok) {
-      if (aiResponse.status === 429) {
-        return new Response(JSON.stringify({ error: "Rate limit exceeded" }), {
-          status: 429, headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-      if (aiResponse.status === 402) {
-        return new Response(JSON.stringify({ error: "AI credits depleted" }), {
-          status: 402, headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-      throw new Error(`AI error: ${aiResponse.status}`);
-    }
-
-    const aiResult = await aiResponse.json();
-    const toolCall = aiResult.choices?.[0]?.message?.tool_calls?.[0];
-    if (!toolCall) throw new Error("No AI extraction result");
-
-    const extraction = validateReceipt(JSON.parse(toolCall.function.arguments));
-
+    // The approved per-practice binding is server-only. Send the receipt,
+    // not the client identifier, practice chart, permissions or arbitrary tools.
+    const { extraction, responseId, model } = await extractReceipt(binding,file.type,new Uint8Array(arrayBuffer));
+    const current = await requireStaff(supabase,token);
+    if(current.userId!==actor.userId||current.tenantId!==actor.tenantId)throw new AccessError("Practice context changed.",403);
+    await requirePermissions(supabase,current,["documents.upload","ledger.view","ocr.view"]);
+    await requireClient(supabase,current.tenantId,clientId);
+    const provenance = {provider:"openai",model,requested_model:binding.model,response_id:responseId,approval_ref:binding.approvalRef,source_sha256:sha256,extracted_at:new Date().toISOString(),schema:"taxlounge_receipt_v1",advisory_only:true};
     // Do not persist a document before AI extraction succeeds and passes
     // financial validation: retries after provider errors remain possible.
     // Upload file to storage
     const filePath = `${actor.tenantId}/${clientId}/receipts/${crypto.randomUUID()}`;
     const { error: uploadErr } = await supabase.storage
       .from("client-documents")
-      .upload(filePath, file, { contentType: file.type });
-    if (uploadErr) throw uploadErr;
+      .upload(filePath, file, { contentType: file.type, upsert: false });
+    if (uploadErr) throw new AccessError("Receipt storage was not confirmed; reconcile saved evidence before retrying.",503);
 
     // Create document record
     const { data: doc, error: docErr } = await supabase
@@ -199,7 +99,7 @@ Deno.serve(async (req) => {
       })
       .select()
       .single();
-    if (docErr) { await supabase.storage.from("client-documents").remove([filePath]); throw docErr; }
+    if (docErr || !doc) throw new AccessError("Receipt metadata save was not confirmed; reconcile the source before retrying.",503);
 
     const { error: fingerprintErr } = await supabase.from("document_fingerprints").insert({
       tenant_id: actor.tenantId,
@@ -208,19 +108,12 @@ Deno.serve(async (req) => {
       sha256,
       size_bytes: file.size,
     });
-    if (fingerprintErr) {
-      await supabase.from("documents").delete().eq("id", doc.id);
-      await supabase.storage.from("client-documents").remove([filePath]);
-      throw fingerprintErr;
-    }
-
-    // Find suggested account
-    const suggestedAccount = (accounts || []).find(a => a.code === extraction.suggested_account_code);
+    if (fingerprintErr) throw new AccessError("Receipt fingerprint save was not confirmed; retain the source and reconcile before retrying.",503);
 
     const confidence = extraction.confidence === "high" ? 95 : extraction.confidence === "medium" ? 75 : 45;
-    const totalGrossPence = Math.round(Number(extraction.total_pence) || 0);
-    const totalVatPence = Math.round(Number(extraction.vat_pence) || 0);
-    const totalNetPence = Math.round(extraction.subtotal_pence ?? (totalGrossPence - totalVatPence));
+    const totalGrossPence = extraction.total_pence;
+    const totalVatPence = extraction.vat_pence;
+    const totalNetPence = extraction.subtotal_pence;
     const { data: savedExtraction, error: extractionErr } = await extractionWriter
       .from("receipt_extractions")
       .insert({
@@ -235,37 +128,33 @@ Deno.serve(async (req) => {
         total_vat_pence: totalVatPence,
         total_net_pence: totalNetPence,
         confidence,
-        raw_json: extraction,
+        raw_json: { ...extraction, provenance },
       })
       .select("id")
       .single();
-    if (extractionErr) {
-      // Best-effort rollback of the just-created draft. Never leave a
-      // duplicate fingerprint that prevents a corrected retry.
-      await supabase.from("document_fingerprints").delete()
-        .eq("tenant_id", actor.tenantId).eq("document_id", doc.id);
-      await supabase.from("documents").delete()
-        .eq("tenant_id", actor.tenantId).eq("id", doc.id);
-      await supabase.storage.from("client-documents").remove([filePath]);
-      throw new AccessError("Receipt extraction could not be saved; retry after review", 503);
+    if (extractionErr || !savedExtraction) {
+      // A network error is not proof that a write failed. Never delete the
+      // source or fingerprint in an uncertain-save path.
+      throw new AccessError("Receipt extraction save was not confirmed; reconcile saved evidence before retrying.",503);
     }
-
-    await supabase.from("documents").update({
+    const marked = await supabase.from("documents").update({
       status: "processed",
       ocr_text: JSON.stringify(extraction),
-    }).eq("id", doc.id);
+    }).eq("tenant_id",actor.tenantId).eq("client_id",clientId).eq("id",doc.id).select("id").single();
+    if(marked.error||!marked.data)throw new AccessError("Extraction saved but document status could not be confirmed; open the review queue before retrying.",503);
 
     return new Response(JSON.stringify({
       document_id: doc.id,
       extraction_id: savedExtraction.id,
       extraction,
-      suggested_account: suggestedAccount || null,
+      suggested_account: null,
     }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (e) {
-    console.error("receipt-ocr error:", e);
-    return new Response(JSON.stringify({ error: e instanceof Error ? e.message : "Unknown error" }), {
+    // Do not log provider bodies, images, credentials or receipt contents.
+    console.error("receipt-ocr failed", e instanceof AccessError ? e.status : 500);
+    return new Response(JSON.stringify({ error: e instanceof AccessError ? e.message : "Receipt processing failed; check the evidence library before retrying." }), {
       status: e instanceof AccessError ? e.status : 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   }
