@@ -2,6 +2,8 @@ import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { usePermissions } from "@/hooks/usePermissions";
+import { useAuth } from "@/contexts/AuthContext";
+import { accountsWorkspaceLink, validAccountingDate } from "@/lib/bookkeepingHandoff";
 import { useClientContext } from "@/contexts/ClientContext";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -35,7 +37,10 @@ const statusConfig: Record<string, { label: string; variant: "default" | "second
 };
 
 export default function SelfAssessment() {
-  const { tenantId } = usePermissions();
+  const { tenantId, userKind, loading, can } = usePermissions();
+  const { user } = useAuth();
+  const allowed = !!tenantId && !!user && !loading && userKind === "staff" && can("accounts", "view");
+  const mayPrepare = allowed && can("accounts", "prepare");
   const { selectedClientId } = useClientContext();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -46,8 +51,8 @@ export default function SelfAssessment() {
   const [newTaxYearStart, setNewTaxYearStart] = useState("");
   const [newTaxYearEnd, setNewTaxYearEnd] = useState("");
 
-  const { data: periods = [], isLoading } = useQuery({
-    queryKey: ["sa-periods", tenantId, selectedClientId],
+  const { data: periods = [], isLoading, isError, isSuccess, refetch } = useQuery({
+    queryKey: ["sa-periods", tenantId, user?.id, selectedClientId, allowed],
     queryFn: async () => {
       let q = supabase
         .from("accounts_periods")
@@ -60,20 +65,28 @@ export default function SelfAssessment() {
       if (error) throw error;
       return data ?? [];
     },
-    enabled: !!tenantId,
+    enabled: allowed,
   });
 
-  const { data: clients = [] } = useQuery({
-    queryKey: ["clients-sa", tenantId],
+  const { data: clients = [], isError: clientsError } = useQuery({
+    queryKey: ["clients-sa", tenantId, user?.id, selectedClientId, allowed],
     queryFn: async () => {
-      const { data } = await supabase.from("clients").select("id, legal_name, entity_type, utr").eq("status", "active").in("entity_type", ["sole_trader", "partnership", "trust"]).order("legal_name");
+      let q = supabase.from("clients").select("id, legal_name, entity_type").eq("tenant_id", tenantId!).eq("status", "active").in("entity_type", ["sole_trader", "partnership", "trust"]);
+      if (selectedClientId) q = q.eq("id", selectedClientId);
+      const { data, error } = await q.order("legal_name");
+      if (error) throw error;
       return data ?? [];
     },
-    enabled: !!tenantId,
+    enabled: allowed,
   });
 
   const createPeriod = useMutation({
     mutationFn: async () => {
+      const client = clients.find(c => c.id === newPeriodClientId);
+      if (!mayPrepare || clientsError || !client || (selectedClientId && client.id !== selectedClientId)) throw new Error("Choose an authorised client");
+      const expected = client.entity_type === "partnership" ? "sa800" : client.entity_type === "trust" ? "sa900" : "sa100";
+      if (newPeriodType !== expected) throw new Error("The return type must match the client entity");
+      if (!validAccountingDate(newTaxYearStart) || !validAccountingDate(newTaxYearEnd) || !newTaxYearStart.endsWith("-04-06") || newTaxYearEnd !== `${Number(newTaxYearStart.slice(0,4))+1}-04-05`) throw new Error("Choose a full tax year from 6 April to the following 5 April");
       const { error } = await supabase.from("accounts_periods").insert({
         tenant_id: tenantId!,
         client_id: newPeriodClientId,
@@ -81,7 +94,7 @@ export default function SelfAssessment() {
         period_end: newTaxYearEnd,
         period_type: newPeriodType,
         accounts_standard: "FRS 105",
-        filing_deadline: `${parseInt(newTaxYearEnd.split("-")[0]) + 1}-01-31`,
+        filing_deadline: null,
         status: "not_started",
         sa_status: "not_started",
       });
@@ -95,6 +108,7 @@ export default function SelfAssessment() {
     onError: (err: any) => toast.error(err.message),
   });
 
+  const count = (n: number) => allowed && isSuccess && !isError ? n : "—";
   const filtered = filterForm === "all"
     ? periods
     : periods.filter((p: any) => p.period_type === filterForm.toLowerCase());
@@ -102,6 +116,7 @@ export default function SelfAssessment() {
   const inProgress = filtered.filter((p: any) => p.sa_status === "in_progress").length;
   const submitted = filtered.filter((p: any) => p.sa_status === "submitted").length;
 
+  if (!allowed) return <Card><CardContent className="p-6" role="status">{loading ? "Checking tax workspace access…" : "Self Assessment access unavailable."}</CardContent></Card>;
   return (
     <div className="space-y-6">
       <WorkspacePageHeader eyebrow="Personal and partnership tax" title="Self Assessment" description="SA100, SA800 and SA900 preparation with review, approval and submission evidence." actions={<>
@@ -114,24 +129,26 @@ export default function SelfAssessment() {
               ))}
             </SelectContent>
           </Select>
-          <Button className="gap-1.5" onClick={() => setShowNewPeriod(true)}>
+          <Button className="gap-1.5" disabled={!mayPrepare || clientsError} onClick={() => { setNewPeriodClientId(""); setShowNewPeriod(true); }}>
             <Plus className="w-4 h-4" /> New SA Return
           </Button>
         </>} />
 
-      <Card className="border-warning/30 bg-warning/5"><CardContent className="flex items-start gap-2 pt-4 text-sm"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" /><p>Preparation only: PracticeCraft does not yet generate or file current-year Self Assessment returns. Any existing “submitted” status is a legacy workflow record and must be checked against an HMRC receipt.</p></CardContent></Card>
+      <Card className="border-warning/30 bg-warning/5"><CardContent className="flex items-start gap-2 pt-4 text-sm"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" /><p>Preparation only: TaxLounge does not yet generate or file current-year Self Assessment returns. Any existing “submitted” status is a legacy workflow record and must be checked against an HMRC receipt.</p></CardContent></Card>
 
+      {isError && <div role="alert" className="rounded border p-3">Tax records unavailable. <Button variant="outline" onClick={() => void refetch()}>Retry</Button></div>}
+      <p className="text-xs text-muted-foreground">Counts cover up to 200 visible return records. Confirm filing deadlines individually; a new record does not assign an assumed deadline.</p>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <KPICard title="Total Returns" value={filtered.length} change="All SA returns" changeType="neutral" icon={FileText} iconColor="bg-muted" />
-        <KPICard title="In Progress" value={inProgress} change="Being prepared" changeType={inProgress > 0 ? "negative" : "positive"} icon={Calculator} iconColor="bg-warning/10" />
-        <KPICard title="Paper Deadline" value="31 Oct" change="Online: 31 Jan" changeType="neutral" icon={Clock} iconColor="bg-[hsl(var(--info))]/10" />
-        <KPICard title="Legacy submitted status" value={submitted} change="Verify against HMRC receipt" changeType="neutral" icon={CheckCircle2} iconColor="bg-[hsl(var(--success))]/10" />
+        <KPICard title="Total Returns" value={count(filtered.length)} change="All SA returns" changeType="neutral" icon={FileText} iconColor="bg-muted" />
+        <KPICard title="In Progress" value={count(inProgress)} change="Being prepared" changeType={inProgress > 0 ? "negative" : "positive"} icon={Calculator} iconColor="bg-warning/10" />
+        <KPICard title="Deadline review" value="Required" change="Check return-specific dates" changeType="neutral" icon={Clock} iconColor="bg-[hsl(var(--info))]/10" />
+        <KPICard title="Legacy submitted status" value={count(submitted)} change="Verify against HMRC receipt" changeType="neutral" icon={CheckCircle2} iconColor="bg-[hsl(var(--success))]/10" />
       </div>
 
-      <Tabs defaultValue="active">
+      {!isError && <Tabs defaultValue="active">
         <TabsList>
           <TabsTrigger value="active">Active ({filtered.filter((p: any) => p.sa_status !== "submitted").length})</TabsTrigger>
-          <TabsTrigger value="submitted">Submitted ({submitted})</TabsTrigger>
+          <TabsTrigger value="submitted">Legacy submitted ({submitted})</TabsTrigger>
         </TabsList>
 
         <TabsContent value="active">
@@ -164,7 +181,7 @@ export default function SelfAssessment() {
                       const sc = statusConfig[p.sa_status] || statusConfig.not_started;
                       const Icon = sc.icon;
                       return (
-                        <TableRow key={p.id} className="cursor-pointer hover:bg-muted/50" onClick={() => navigate("/accounts")}>
+                        <TableRow key={p.id} className="cursor-pointer hover:bg-muted/50" onClick={() => navigate(accountsWorkspaceLink(p.client_id,p.id))}>
                           <TableCell className="font-medium">{client?.legal_name ?? "—"}</TableCell>
                           <TableCell>
                             <Badge variant="outline">{p.period_type?.toUpperCase()}</Badge>
@@ -184,7 +201,7 @@ export default function SelfAssessment() {
                             </Badge>
                           </TableCell>
                           <TableCell>
-                            <Button variant="ghost" size="sm" className="gap-1" onClick={(e) => { e.stopPropagation(); navigate("/accounts"); }}>
+                            <Button variant="ghost" size="sm" className="gap-1" onClick={(e) => { e.stopPropagation(); navigate(accountsWorkspaceLink(p.client_id,p.id)); }}>
                               <Pencil className="w-3 h-3" /> Open <ArrowRight className="w-3 h-3" />
                             </Button>
                           </TableCell>
@@ -208,7 +225,7 @@ export default function SelfAssessment() {
         <TabsContent value="submitted">
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">Submitted Returns</CardTitle>
+              <CardTitle className="text-base">Legacy submission records</CardTitle>
             </CardHeader>
             <CardContent>
               <Table>
@@ -217,7 +234,7 @@ export default function SelfAssessment() {
                     <TableHead>Client</TableHead>
                     <TableHead>Form</TableHead>
                     <TableHead>Tax Year</TableHead>
-                    <TableHead>Submitted</TableHead>
+                    <TableHead>Last updated</TableHead>
                     <TableHead>Status</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -232,7 +249,7 @@ export default function SelfAssessment() {
                         <TableCell>{p.updated_at?.slice(0, 10)}</TableCell>
                         <TableCell>
                           <Badge variant="default" className="gap-1">
-                            <CheckCircle2 className="w-3 h-3" /> Submitted
+                            <CheckCircle2 className="w-3 h-3" /> Legacy status
                           </Badge>
                         </TableCell>
                       </TableRow>
@@ -241,7 +258,7 @@ export default function SelfAssessment() {
                   {filtered.filter((p: any) => p.sa_status === "submitted").length === 0 && (
                     <TableRow>
                       <TableCell colSpan={5} className="text-center text-muted-foreground py-12">
-                        No submitted SA returns yet.
+                        No legacy submission records.
                       </TableCell>
                     </TableRow>
                   )}
@@ -250,7 +267,7 @@ export default function SelfAssessment() {
             </CardContent>
           </Card>
         </TabsContent>
-      </Tabs>
+      </Tabs>}
 
       {/* New SA Period Dialog */}
       <Dialog open={showNewPeriod} onOpenChange={setShowNewPeriod}>
@@ -298,7 +315,7 @@ export default function SelfAssessment() {
                 <Input type="date" value={newTaxYearEnd} onChange={(e) => setNewTaxYearEnd(e.target.value)} placeholder="e.g. 2025-04-05" />
               </div>
             </div>
-            <Button className="w-full" onClick={() => createPeriod.mutate()} disabled={!newPeriodClientId || !newTaxYearStart || !newTaxYearEnd}>
+            <Button className="w-full" onClick={() => createPeriod.mutate()} disabled={!mayPrepare || clientsError || createPeriod.isPending || !newPeriodClientId || !newTaxYearStart || !newTaxYearEnd}>
               Create Return
             </Button>
           </div>
