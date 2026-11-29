@@ -5,6 +5,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { usePermissions } from "@/hooks/usePermissions";
 import { validateTrialBalance, statementTotals } from "@/lib/accountsDraftMath";
 import { isCutoffRow } from "@/lib/cutoffWorkpapers";
+import { parsePence } from "@/lib/quickEntry";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -73,8 +74,8 @@ const DEFAULT_SOLE_TRADER_TB: TBEntry[] = [
   { account_code: "6400", account_name: "Advertising", account_type: "expense", debit_pence: 0, credit_pence: 0, adjustment_debit_pence: 0, adjustment_credit_pence: 0, adjustment_notes: "", sort_order: 540, comparative_debit_pence: 0, comparative_credit_pence: 0 },
 ];
 
-const penceToStr = (v: number) => (v / 100).toFixed(2);
-const strToPence = (s: string) => Math.round(parseFloat(s || "0") * 100);
+const penceToStr = (v: number) => Number.isSafeInteger(v) && v >= 0 ? (v / 100).toFixed(2) : "—";
+const strToPence = (s: string) => { try { return parsePence(s); } catch { return -1; } };
 
 type Props = {
   entries: TBEntry[];
@@ -84,14 +85,16 @@ type Props = {
   clientId?: string;
   periodId?: string;
   showComparatives?: boolean;
+  readOnly?: boolean;
 };
 
 // Account search component for autocomplete from CoA
-function AccountCodeCell({ value, onChange, onSelectAccount, accounts }: {
+function AccountCodeCell({ value, onChange, onSelectAccount, accounts, disabled }: {
   value: string;
   onChange: (v: string) => void;
   onSelectAccount: (acc: { code: string; name: string; account_type: string }) => void;
   accounts: { code: string; name: string; account_type: string }[];
+  disabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState(value);
@@ -104,10 +107,11 @@ function AccountCodeCell({ value, onChange, onSelectAccount, accounts }: {
   ).slice(0, 10);
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={!disabled && open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <Input
           className="h-8 text-xs font-mono"
+          disabled={disabled}
           value={search}
           onChange={(e) => { setSearch(e.target.value); onChange(e.target.value); setOpen(true); }}
           onFocus={() => { if (accounts.length > 0) setOpen(true); }}
@@ -144,15 +148,20 @@ function AccountCodeCell({ value, onChange, onSelectAccount, accounts }: {
   );
 }
 
-export function TrialBalanceStep({ entries, onChange, entityType, showAdjustments = false, clientId, periodId, showComparatives: initialShowComp = false }: Props) {
+export function TrialBalanceStep({ entries, onChange, entityType, showAdjustments = false, clientId, periodId, showComparatives: initialShowComp = false, readOnly = false }: Props) {
   const [showAdj, setShowAdj] = useState(showAdjustments);
   const [showComp, setShowComp] = useState(initialShowComp);
   const [showBfDialog, setShowBfDialog] = useState(false);
   const { user } = useAuth();
   const { tenantId, can, userKind, loading } = usePermissions();
-  const mayPrepare = !!user && !!tenantId && !loading && userKind === "staff" && can("accounts", "prepare");
+  const mayPrepare = !readOnly && !!user && !!tenantId && !loading && userKind === "staff" && can("accounts", "prepare");
   const [importing, setImporting] = useState(false);
   const gridRef = useRef<HTMLDivElement>(null);
+  const editable = mayPrepare && !importing;
+  const latest = useRef({entries,mayPrepare,tenantId,clientId,periodId,userId:user?.id});
+  latest.current={entries,mayPrepare,tenantId,clientId,periodId,userId:user?.id};
+  useEffect(()=>()=>{latest.current={...latest.current,mayPrepare:false};},[]);
+  const stillCurrent=()=>latest.current.mayPrepare && latest.current.entries===entries && latest.current.tenantId===tenantId && latest.current.clientId===clientId && latest.current.periodId===periodId && latest.current.userId===user?.id;
 
   const currentPeriod = useQuery({
     queryKey: ["tb-current-period", tenantId, user?.id, clientId, periodId],
@@ -199,43 +208,13 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
     enabled: mayPrepare && !!clientId && !!scopedPeriod,
   });
 
-  // Keyboard navigation: Tab/Enter moves to next cell, Shift+Tab goes back
+  // Preserve native Tab/Shift+Tab traversal, including leaving the grid.
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLInputElement>, rowIdx: number, colIdx: number) => {
-    if (e.key === "Enter" || (e.key === "Tab" && !e.shiftKey)) {
-      e.preventDefault();
-      const grid = gridRef.current;
-      if (!grid) return;
-      const inputs = grid.querySelectorAll<HTMLInputElement>("input[data-tb-cell]");
-      const currentKey = `${rowIdx}-${colIdx}`;
-      const inputArr = Array.from(inputs);
-      const currentIdx = inputArr.findIndex(el => el.dataset.tbCell === currentKey);
-      if (currentIdx >= 0 && currentIdx < inputArr.length - 1) {
-        inputArr[currentIdx + 1].focus();
-        inputArr[currentIdx + 1].select();
-      } else if (e.key === "Enter") {
-        // Add new row on Enter at last cell
-        addRow();
-        setTimeout(() => {
-          const newInputs = gridRef.current?.querySelectorAll<HTMLInputElement>("input[data-tb-cell]");
-          if (newInputs && newInputs.length > 0) {
-            newInputs[newInputs.length - 5]?.focus(); // focus first cell of new row (code)
-          }
-        }, 50);
-      }
-    } else if (e.key === "Tab" && e.shiftKey) {
-      e.preventDefault();
-      const grid = gridRef.current;
-      if (!grid) return;
-      const inputs = grid.querySelectorAll<HTMLInputElement>("input[data-tb-cell]");
-      const currentKey = `${rowIdx}-${colIdx}`;
-      const inputArr = Array.from(inputs);
-      const currentIdx = inputArr.findIndex(el => el.dataset.tbCell === currentKey);
-      if (currentIdx > 0) {
-        inputArr[currentIdx - 1].focus();
-        inputArr[currentIdx - 1].select();
-      }
-    }
-  }, [entries.length]);
+    if (e.key !== "Enter" || !editable) return;
+    const inputs=Array.from(gridRef.current?.querySelectorAll<HTMLInputElement>("input[data-tb-cell]:not(:disabled)")??[]);
+    const index=inputs.findIndex(el=>el.dataset.tbCell===`${rowIdx}-${colIdx}`);
+    if(index>=0&&index<inputs.length-1){e.preventDefault();inputs[index+1].focus();inputs[index+1].select();}
+  },[editable]);
 
   const pullFromLedger = async () => {
     if (!mayPrepare || !can("ledger", "view") || !tenantId || !clientId || !scopedPeriod || importing || entries.length) return;
@@ -273,6 +252,7 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
         sort_order: (i + 1) * 10, comparative_debit_pence: 0, comparative_credit_pence: 0,
       }));
       validateTrialBalance(rows);
+      if(!stillCurrent())throw new Error("The draft or client context changed during the import. Nothing was applied.");
       onChange(rows);
       toast.success("Posted period movements imported into the draft. Opening balances must be reconciled separately.");
     } catch (err: unknown) { toast.error(err instanceof Error ? err.message : "Ledger import unavailable"); }
@@ -281,6 +261,7 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
 
   const bringForward = async (sourcePeriodId: string) => {
     if (!mayPrepare || !tenantId || !clientId || !scopedPeriod || importing || !priorPeriods.some(p => p.id === sourcePeriodId)) return;
+    if(entries.some(row=>row.comparative_debit_pence!==0||row.comparative_credit_pence!==0)){toast.error("Comparatives already exist. Reconcile them before importing another period.");return;}
     setImporting(true);
     try {
       const source = await supabase.from("accounts_periods").select("id").eq("tenant_id", tenantId).eq("client_id", clientId).eq("id", sourcePeriodId).lt("period_end", scopedPeriod.period_start).single();
@@ -303,6 +284,7 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
       });
       for (const row of byCode.values()) merged.push({ account_code: row.account_code, account_name: row.account_name, account_type: row.account_type, debit_pence: 0, credit_pence: 0, adjustment_debit_pence: 0, adjustment_credit_pence: 0, adjustment_notes: "Comparative only — confirm opening balance and mapping", sort_order: (merged.length + 1) * 10, comparative_debit_pence: row.debit_pence + row.adjustment_debit_pence, comparative_credit_pence: row.credit_pence + row.adjustment_credit_pence });
       validateTrialBalance(merged);
+      if(!stillCurrent())throw new Error("The draft or client context changed during the import. Nothing was applied.");
       onChange(merged);
       setShowBfDialog(false);
       setShowComp(true);
@@ -312,43 +294,14 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
   };
 
   const loadTemplate = () => {
+    if(!editable || entries.length)return;
     const template = entityType === "sole_trader" ? DEFAULT_SOLE_TRADER_TB : DEFAULT_LTD_TB;
-    onChange(template);
+    onChange(template.map(row=>({...row})));
     toast.success("Template loaded — enter your balances");
   };
 
-  const handleCSVImport = () => {
-    const input = document.createElement("input");
-    input.type = "file"; input.accept = ".csv";
-    input.onchange = (e) => {
-      const file = (e.target as HTMLInputElement).files?.[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = (ev) => {
-        const text = ev.target?.result as string;
-        const lines = text.split("\n").filter(Boolean);
-        const parsed: TBEntry[] = [];
-        lines.slice(1).forEach((line, i) => {
-          const cols = line.split(",").map(c => c.trim().replace(/^"|"$/g, ""));
-          if (cols.length >= 4) {
-            parsed.push({
-              account_code: cols[0], account_name: cols[1], account_type: cols[2] || "expense",
-              debit_pence: strToPence(cols[3]), credit_pence: strToPence(cols[4] || "0"),
-              adjustment_debit_pence: 0, adjustment_credit_pence: 0, adjustment_notes: "",
-              sort_order: (i + 1) * 10,
-              comparative_debit_pence: strToPence(cols[5] || "0"), comparative_credit_pence: strToPence(cols[6] || "0"),
-            });
-          }
-        });
-        if (parsed.length > 0) { onChange(parsed); toast.success(`Imported ${parsed.length} lines from CSV`); }
-        else { toast.error("No valid rows found. Expected: Code, Name, Type, Debit, Credit [, CompDr, CompCr]"); }
-      };
-      reader.readAsText(file);
-    };
-    input.click();
-  };
-
   const addRow = () => {
+    if(!editable)return;
     onChange([...entries, {
       account_code: "", account_name: "", account_type: "expense",
       debit_pence: 0, credit_pence: 0,
@@ -358,16 +311,16 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
     }]);
   };
 
-  const removeRow = (idx: number) => { if (!entries[idx] || entries[idx].id || isCutoffRow(entries[idx])) return; onChange(entries.filter((_, i) => i !== idx)); };
+  const removeRow = (idx: number) => { if (!editable || !entries[idx] || entries[idx].id || isCutoffRow(entries[idx])) return; onChange(entries.filter((_, i) => i !== idx)); };
 
   const updateEntry = (idx: number, field: keyof TBEntry, value: any) => {
-    if (!entries[idx]) return;
+    if (!editable || !entries[idx]) return;
     if (isCutoffRow(entries[idx]) && ["account_code","account_type","adjustment_debit_pence","adjustment_credit_pence","adjustment_notes"].includes(field)) return;
     onChange(entries.map((entry,i)=>i===idx?{...entry,[field]:value}:entry));
   };
 
   const selectAccount = (idx: number, acc: { code: string; name: string; account_type: string }) => {
-    if (!entries[idx] || isCutoffRow(entries[idx])) return;
+    if (!editable || !entries[idx] || isCutoffRow(entries[idx])) return;
     const next = [...entries];
     next[idx] = { ...next[idx], account_code: acc.code, account_name: acc.name, account_type: acc.account_type };
     onChange(next);
@@ -379,7 +332,9 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
   const adjTotalCredit = entries.reduce((a, e) => a + e.adjustment_credit_pence, 0);
   const compTotalDebit = entries.reduce((a, e) => a + (e.comparative_debit_pence || 0), 0);
   const compTotalCredit = entries.reduce((a, e) => a + (e.comparative_credit_pence || 0), 0);
-  const balanced = totalDebit === totalCredit;
+  let invalid = false;
+  if(entries.length)try{validateTrialBalance(entries);}catch{invalid=true;}
+  const balanced = entries.length>0 && !invalid && totalDebit === totalCredit;
   const finalDebit = totalDebit + adjTotalDebit;
   const finalCredit = totalCredit + adjTotalCredit;
   const difference = Math.abs(totalDebit - totalCredit);
@@ -391,11 +346,11 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
         {balanced ? <CheckCircle2 className="w-5 h-5 text-[hsl(var(--success))]" /> : <AlertTriangle className="w-5 h-5 text-destructive" />}
         <div className="flex-1">
           <span className="text-sm font-semibold">
-            {balanced ? "Trial Balance is balanced" : `Out of balance by £${penceToStr(difference)}`}
+            {!entries.length ? "No trial balance entered" : invalid ? "Invalid account or amount — check the draft" : balanced ? "Base trial balance reconciles" : `Out of balance by £${penceToStr(difference)}`}
           </span>
           <span className="text-xs text-muted-foreground ml-3">
             Dr £{penceToStr(totalDebit)} / Cr £{penceToStr(totalCredit)}
-            {showAdj && ` · Adjusted: Dr £${penceToStr(finalDebit)} / Cr £${penceToStr(finalCredit)}`}
+            {showAdj && ` · Adjustments: Dr £${penceToStr(adjTotalDebit)} / Cr £${penceToStr(adjTotalCredit)} · Adjusted: Dr £${penceToStr(finalDebit)} / Cr £${penceToStr(finalCredit)}`}
           </span>
         </div>
         <Badge variant={balanced ? "default" : "destructive"}>{entries.length} accounts</Badge>
@@ -403,7 +358,7 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
 
       <Card>
         <CardHeader className="pb-3">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
             <div>
               <CardTitle className="text-base">Trial Balance</CardTitle>
               <CardDescription>Import posted period movements into an empty draft, then reconcile opening balances. Prior-year import supplies comparatives only. Existing saved rows are preserved.</CardDescription>
@@ -413,15 +368,12 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
                 <Database className="w-3.5 h-3.5" /> Import Period Movements
               </Button>
               {priorPeriods.length > 0 && (
-                <Button variant="outline" size="sm" onClick={() => setShowBfDialog(true)} disabled={importing || !mayPrepare} className="gap-1">
+                <Button variant="outline" size="sm" onClick={() => setShowBfDialog(true)} disabled={!editable || entries.some(row=>row.comparative_debit_pence!==0||row.comparative_credit_pence!==0)} className="gap-1">
                   <RotateCcw className="w-3.5 h-3.5" /> Import Comparatives
                 </Button>
               )}
               <Button variant="outline" size="sm" disabled={importing || entries.length > 0 || !mayPrepare} onClick={loadTemplate}>
                 <Download className="w-3.5 h-3.5 mr-1" /> Load Template
-              </Button>
-              <Button variant="outline" size="sm" disabled={importing || entries.length > 0 || !mayPrepare} onClick={handleCSVImport}>
-                <Upload className="w-3.5 h-3.5 mr-1" /> Import CSV
               </Button>
               <Button variant="outline" size="sm" onClick={() => setShowAdj(!showAdj)}>
                 {showAdj ? "Hide Adjustments" : "Show Adjustments"}
@@ -461,19 +413,20 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
                     <TableCell className="p-1">
                       {isCutoffRow(entry)?<span className="text-xs font-medium" title="Controlled cut-off workpaper">{entry.account_code} · Cut-off</span>:<AccountCodeCell
                         value={entry.account_code}
+                        disabled={!editable}
                         onChange={(v) => updateEntry(idx, "account_code", v)}
                         onSelectAccount={(acc) => selectAccount(idx, acc)}
                         accounts={coaAccounts}
                       />}
                     </TableCell>
                     <TableCell className="p-1">
-                      <Input className="h-8 text-xs" value={entry.account_name}
+                      <Input className="h-8 text-xs" disabled={!editable} value={entry.account_name}
                         data-tb-cell={`${idx}-1`}
                         onChange={(e) => updateEntry(idx, "account_name", e.target.value)}
                         onKeyDown={(e) => handleKeyDown(e, idx, 1)} />
                     </TableCell>
                     <TableCell className="p-1">
-                      <Select value={entry.account_type} disabled={isCutoffRow(entry)} onValueChange={(v) => updateEntry(idx, "account_type", v)}>
+                      <Select value={entry.account_type} disabled={!editable||isCutoffRow(entry)} onValueChange={(v) => updateEntry(idx, "account_type", v)}>
                         <SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger>
                         <SelectContent>
                           {ACCOUNT_TYPES.map(t => <SelectItem key={t} value={t} className="capitalize text-xs">{t}</SelectItem>)}
@@ -483,7 +436,7 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
                     <TableCell className="p-1">
                       <Input className="h-8 text-xs text-right font-mono" type="number" step="0.01"
                         data-tb-cell={`${idx}-3`}
-                        value={penceToStr(entry.debit_pence)}
+                        disabled={!editable} aria-invalid={entry.debit_pence<0} value={penceToStr(entry.debit_pence)==="—"?"":penceToStr(entry.debit_pence)}
                         onChange={(e) => updateEntry(idx, "debit_pence", strToPence(e.target.value))}
                         onKeyDown={(e) => handleKeyDown(e, idx, 3)}
                         onFocus={(e) => e.target.select()} />
@@ -491,7 +444,7 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
                     <TableCell className="p-1">
                       <Input className="h-8 text-xs text-right font-mono" type="number" step="0.01"
                         data-tb-cell={`${idx}-4`}
-                        value={penceToStr(entry.credit_pence)}
+                        disabled={!editable} aria-invalid={entry.credit_pence<0} value={penceToStr(entry.credit_pence)==="—"?"":penceToStr(entry.credit_pence)}
                         onChange={(e) => updateEntry(idx, "credit_pence", strToPence(e.target.value))}
                         onKeyDown={(e) => handleKeyDown(e, idx, 4)}
                         onFocus={(e) => e.target.select()} />
@@ -499,16 +452,16 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
                     {showAdj && <>
                       <TableCell className="p-1 bg-accent/10">
                         <Input className="h-8 text-xs text-right font-mono" type="number" step="0.01"
-                          disabled={isCutoffRow(entry)} data-tb-cell={`${idx}-5`}
-                          value={penceToStr(entry.adjustment_debit_pence)}
+                          disabled={!editable||isCutoffRow(entry)} data-tb-cell={`${idx}-5`}
+                          aria-invalid={entry.adjustment_debit_pence<0} value={penceToStr(entry.adjustment_debit_pence)==="—"?"":penceToStr(entry.adjustment_debit_pence)}
                           onChange={(e) => updateEntry(idx, "adjustment_debit_pence", strToPence(e.target.value))}
                           onKeyDown={(e) => handleKeyDown(e, idx, 5)}
                           onFocus={(e) => e.target.select()} />
                       </TableCell>
                       <TableCell className="p-1 bg-accent/10">
                         <Input className="h-8 text-xs text-right font-mono" type="number" step="0.01"
-                          disabled={isCutoffRow(entry)} data-tb-cell={`${idx}-6`}
-                          value={penceToStr(entry.adjustment_credit_pence)}
+                          disabled={!editable||isCutoffRow(entry)} data-tb-cell={`${idx}-6`}
+                          aria-invalid={entry.adjustment_credit_pence<0} value={penceToStr(entry.adjustment_credit_pence)==="—"?"":penceToStr(entry.adjustment_credit_pence)}
                           onChange={(e) => updateEntry(idx, "adjustment_credit_pence", strToPence(e.target.value))}
                           onKeyDown={(e) => handleKeyDown(e, idx, 6)}
                           onFocus={(e) => e.target.select()} />
@@ -524,7 +477,7 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
                       <TableCell className="p-1 bg-accent/10">
                         <Input className="h-8 text-xs text-right font-mono" type="number" step="0.01"
                           data-tb-cell={`${idx}-8`}
-                          value={penceToStr(entry.comparative_debit_pence || 0)}
+                          disabled={!editable} aria-invalid={entry.comparative_debit_pence<0} value={penceToStr(entry.comparative_debit_pence || 0)==="—"?"":penceToStr(entry.comparative_debit_pence || 0)}
                           onChange={(e) => updateEntry(idx, "comparative_debit_pence", strToPence(e.target.value))}
                           onKeyDown={(e) => handleKeyDown(e, idx, 8)}
                           onFocus={(e) => e.target.select()} />
@@ -532,14 +485,14 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
                       <TableCell className="p-1 bg-accent/10">
                         <Input className="h-8 text-xs text-right font-mono" type="number" step="0.01"
                           data-tb-cell={`${idx}-9`}
-                          value={penceToStr(entry.comparative_credit_pence || 0)}
+                          disabled={!editable} aria-invalid={entry.comparative_credit_pence<0} value={penceToStr(entry.comparative_credit_pence || 0)==="—"?"":penceToStr(entry.comparative_credit_pence || 0)}
                           onChange={(e) => updateEntry(idx, "comparative_credit_pence", strToPence(e.target.value))}
                           onKeyDown={(e) => handleKeyDown(e, idx, 9)}
                           onFocus={(e) => e.target.select()} />
                       </TableCell>
                     </>}
                     <TableCell className="p-1">
-                      <Button variant="ghost" size="sm" className="h-7 w-7 p-0" disabled={!!entry.id || importing || isCutoffRow(entry)} aria-label="Remove unsaved row" onClick={() => removeRow(idx)}>
+                      <Button variant="ghost" size="sm" className="h-7 w-7 p-0" disabled={!editable || !!entry.id || isCutoffRow(entry)} aria-label="Remove unsaved row" onClick={() => removeRow(idx)}>
                         <Trash2 className="w-3.5 h-3.5 text-destructive" />
                       </Button>
                     </TableCell>
@@ -567,7 +520,7 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
           </div>
 
           <div className="flex items-center justify-between mt-3">
-            <Button variant="outline" size="sm" onClick={addRow}>
+            <Button variant="outline" size="sm" disabled={!editable} onClick={addRow}>
               <Plus className="w-3.5 h-3.5 mr-1" /> Add Row
             </Button>
             {showComp && (
@@ -587,14 +540,14 @@ export function TrialBalanceStep({ entries, onChange, entityType, showAdjustment
           </DialogHeader>
           <div className="space-y-3">
             <p className="text-sm text-muted-foreground">
-              Only internally reviewer-locked prior periods are accepted. Importing replaces the comparative column, not current balances. Confirm opening balances and prior-year mapping separately.
+              Only internally reviewer-locked prior periods are accepted. Importing adds comparatives only when those columns are empty; current balances are preserved. Confirm opening balances and prior-year mapping separately.
             </p>
             {priorPeriods.length === 0 ? (
               <p className="text-sm text-muted-foreground text-center py-4">No prior periods found.</p>
             ) : (
               <div className="space-y-2">
                 {priorPeriods.map((pp: any) => (
-                  <Button key={pp.id} variant="outline" className="w-full justify-between" disabled={importing} onClick={() => bringForward(pp.id)}>
+                  <Button key={pp.id} variant="outline" className="w-full justify-between" disabled={!editable} onClick={() => bringForward(pp.id)}>
                     <span>
                       {new Date(pp.period_start).toLocaleDateString("en-GB", { month: "short", year: "numeric" })} – {new Date(pp.period_end).toLocaleDateString("en-GB", { month: "short", year: "numeric" })}
                     </span>
