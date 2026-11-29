@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { usePermissions } from "@/hooks/usePermissions";
-import { retainSavedAccounts, statementTotals } from "@/lib/accountsDraftMath";
+import { retainSavedAccounts, requireReconciledTrialBalance } from "@/lib/accountsDraftMath";
 import { readCutoffWorkpapers } from "@/lib/cutoffWorkpapers";
 import { CutoffWorkpapers } from "./CutoffWorkpapers";
 import { assetSchedule, validateDepreciationDraft } from "@/lib/assetDepreciation";
@@ -16,6 +16,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { toast } from "sonner";
 import { ArrowLeft, ArrowRight, Save, Send, CheckCircle2, LockKeyhole } from "lucide-react";
 import { TrialBalanceStep, type TBEntry } from "./TrialBalanceStep";
+import { TrialBalanceEvidenceImport } from "./TrialBalanceEvidenceImport";
 import { FinancialStatementsStep } from "./FinancialStatementsStep";
 import { TaxComputationStep, defaultTaxCompData, type TaxCompData } from "./TaxComputationStep";
 import { TaxFormStep } from "./TaxFormStep";
@@ -306,7 +307,7 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
       validateDepreciationDraft(tbEntries, schedule.totals.charge);
       readCutoffWorkpapers(tbEntries, cutoffScope);
       retainSavedAccounts(tbEntries, existingTB ?? []);
-      if (statementTotals(tbEntries).difference !== 0 || (complianceProfile.comparatives_required && statementTotals(tbEntries, true).difference !== 0)) throw new Error("Reconcile the adjusted and required comparative trial balances before requesting review.");
+      requireReconciledTrialBalance(tbEntries, complianceProfile.comparatives_required);
       if (!await saveAll()) throw new Error("Review submission stopped because source saving was not confirmed.");
       const { error } = await supabase.rpc("mark_accounts_prepared", { p_period_id: period.id });
       if (error) throw error;
@@ -397,7 +398,7 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
           onChanged={async () => { await refetchCompliance(); }}
         />
       )}
-      <div className={!maySave && currentStep.key !== "compliance" && currentStep.key !== "evidence" && currentStep.key !== "fixed_assets" && currentStep.key !== "tax_comp" && currentStep.key !== "tax_form" && currentStep.key !== "adj" ? "pointer-events-none opacity-60" : undefined}>
+      <div className={!maySave && currentStep.key !== "compliance" && currentStep.key !== "evidence" && currentStep.key !== "fixed_assets" && currentStep.key !== "tax_comp" && currentStep.key !== "tax_form" && currentStep.key !== "adj" && currentStep.key !== "tb" ? "pointer-events-none opacity-60" : undefined}>
       {currentStep.key === "evidence" && (
         <EvidenceControlStep
           clientId={period.client_id}
@@ -407,14 +408,15 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
         />
       )}
       {currentStep.key === "tb" && (
-        <TrialBalanceStep entries={tbEntries} onChange={rows=>{if(maySave&&!saving)setTbEntries(rows);}} entityType={entityType} clientId={period.client_id} periodId={period.id} showComparatives />
+        <div className="space-y-4">
+          <TrialBalanceEvidenceImport entries={tbEntries} onChange={rows=>{if(maySave&&!saving)setTbEntries(rows);}} target={{clientId:period.client_id,start:period.period_start,end:period.period_end}} readOnly={!maySave||saving} />
+          <TrialBalanceStep entries={tbEntries} onChange={rows=>{if(maySave&&!saving)setTbEntries(rows);}} entityType={entityType} clientId={period.client_id} periodId={period.id} showComparatives readOnly={!maySave||saving} />
+        </div>
       )}
       {currentStep.key === "adj" && (
         <div className="space-y-4">
           <CutoffWorkpapers entries={tbEntries} onChange={setTbEntries} scope={cutoffScope} readOnly={!maySave || saving} />
-          <fieldset disabled={!maySave || saving} className="min-w-0">
-            <TrialBalanceStep entries={tbEntries} onChange={rows=>{if(maySave&&!saving)setTbEntries(rows);}} entityType={entityType} clientId={period.client_id} periodId={period.id} showAdjustments showComparatives />
-          </fieldset>
+          <TrialBalanceStep entries={tbEntries} onChange={rows=>{if(maySave&&!saving)setTbEntries(rows);}} entityType={entityType} clientId={period.client_id} periodId={period.id} showAdjustments showComparatives readOnly={!maySave||saving} />
         </div>
       )}
       {currentStep.key === "fixed_assets" && (

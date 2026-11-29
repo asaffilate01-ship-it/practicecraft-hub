@@ -6,13 +6,31 @@ export const monetaryFields = ["debit_pence", "credit_pence", "adjustment_debit_
 export function validateTrialBalance(entries: readonly TBEntry[]) {
   if (entries.length === 0) throw new Error("Enter or import a trial balance first");
   const codes = new Set<string>();
+  let aggregate = 0n;
   for (const row of entries) {
     const code = row.account_code.trim();
     if (!code || !row.account_name.trim() || !types.includes(row.account_type)) throw new Error("Every trial balance row needs a valid account code, name and classification");
-    if (codes.has(code)) throw new Error("Duplicate trial balance account code: " + code);
-    codes.add(code);
-    for (const field of monetaryFields) if (!Number.isSafeInteger(row[field]) || row[field] < 0) throw new Error("Invalid whole-pence amount for account " + code);
+    if (codes.has(code.toLowerCase())) throw new Error("Duplicate trial balance account code: " + code);
+    codes.add(code.toLowerCase());
+    for (const field of monetaryFields) {
+      if (!Number.isSafeInteger(row[field]) || row[field] < 0) throw new Error("Invalid whole-pence amount for account " + code);
+      aggregate += BigInt(row[field]);
+    }
+    if (aggregate > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("Trial balance amounts exceed the safe aggregate range.");
   }
+}
+export function trialBalanceControlTotals(entries:readonly TBEntry[]) {
+  validateTrialBalance(entries);
+  const total=(field:typeof monetaryFields[number])=>entries.reduce((sum,row)=>sum+row[field],0);
+  const baseDebit=total("debit_pence"),baseCredit=total("credit_pence"),adjustmentDebit=total("adjustment_debit_pence"),adjustmentCredit=total("adjustment_credit_pence"),comparativeDebit=total("comparative_debit_pence"),comparativeCredit=total("comparative_credit_pence");
+  return {baseDebit,baseCredit,adjustmentDebit,adjustmentCredit,comparativeDebit,comparativeCredit,baseDifference:baseDebit-baseCredit,adjustmentDifference:adjustmentDebit-adjustmentCredit,comparativeDifference:comparativeDebit-comparativeCredit};
+}
+export function requireReconciledTrialBalance(entries:readonly TBEntry[],comparativesRequired:boolean) {
+  const totals=trialBalanceControlTotals(entries);
+  if(totals.baseDifference!==0)throw new Error("The unadjusted trial balance must reconcile independently.");
+  if(totals.adjustmentDifference!==0)throw new Error("The adjustment columns must reconcile independently.");
+  if(comparativesRequired&&totals.comparativeDifference!==0)throw new Error("The required comparative trial balance must reconcile.");
+  return totals;
 }
 export function debitBalance(entry: TBEntry, prior = false) {
   return prior ? entry.comparative_debit_pence - entry.comparative_credit_pence :
