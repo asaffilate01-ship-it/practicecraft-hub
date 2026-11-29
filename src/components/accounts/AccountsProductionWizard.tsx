@@ -3,6 +3,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { usePermissions } from "@/hooks/usePermissions";
+import { retainSavedAccounts, statementTotals } from "@/lib/accountsDraftMath";
+import { isDocumentedConfirmation } from "@/lib/accountsConfirmations";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
@@ -66,6 +68,8 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
   const [notesData, setNotesData] = useState<NotesData>(defaultNotesData);
   const [directorsData, setDirectorsData] = useState<DirectorsReportData>(defaultDirectorsReportData);
   const [saving, setSaving] = useState(false);
+  const [uncertainSave, setUncertainSave] = useState(false);
+  
 
   const entityType = period?.clients?.entity_type || "ltd";
   const clientName = period?.clients?.legal_name || "Client";
@@ -189,7 +193,7 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
   }, [existingComp]);
 
   const sourcesReady = allowed && complianceReady && !complianceError && tbReady && !tbError && compReady && !compError;
-  const maySave = mayPrepare && sourcesReady && !isLocked && existingCompliance?.status !== "prepared";
+  const maySave = mayPrepare && sourcesReady && !uncertainSave && !isLocked && existingCompliance?.status !== "prepared";
   const saveTB = async (): Promise<boolean> => {
     if (!maySave || !tenantId || !period.id) {
       toast.error("Accounts cannot be saved until authorised source records are loaded and unlocked.");
@@ -197,27 +201,32 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
     }
     setSaving(true);
     try {
-      if (!tbEntries.length) throw new Error("A non-empty trial balance is required; existing rows have not been deleted.");
-      const { error: deleteError } = await supabase.from("trial_balance_entries").delete().eq("tenant_id", tenantId).eq("period_id", period.id);
-      if (deleteError) throw deleteError;
-      if (tbEntries.length > 0) {
-        const rows = tbEntries.map((e, i) => ({
-          tenant_id: tenantId,
-          period_id: period.id,
-          account_code: e.account_code,
-          account_name: e.account_name,
-          account_type: e.account_type,
-          debit_pence: e.debit_pence,
-          credit_pence: e.credit_pence,
-          adjustment_debit_pence: e.adjustment_debit_pence,
-          adjustment_credit_pence: e.adjustment_credit_pence,
-          adjustment_notes: e.adjustment_notes,
-          sort_order: (i + 1) * 10,
-          comparative_debit_pence: e.comparative_debit_pence || 0,
-          comparative_credit_pence: e.comparative_credit_pence || 0,
-        }));
-        const { error } = await supabase.from("trial_balance_entries").insert(rows);
-        if (error) throw error;
+      // A single bulk upsert is non-destructive. Do not replace or delete saved rows.
+      const fresh = await supabase.from("trial_balance_entries").select("id, account_code, updated_at, brought_forward, source_period_id", { count: "exact" })
+        .eq("tenant_id", tenantId).eq("period_id", period.id);
+      if (fresh.error || fresh.count == null || fresh.data.length !== fresh.count) throw new Error("Complete existing trial balance could not be loaded");
+      const original = existingTB ?? [];
+      if (fresh.data.length !== original.length || fresh.data.some(row => !original.some(saved => saved.id === row.id && saved.updated_at === row.updated_at))) {
+        throw new Error("The saved trial balance has changed. Reopen this period and reconcile the latest version.");
+      }
+      const mapped = retainSavedAccounts(tbEntries, fresh.data);
+      const rows = mapped.map(({ row, previous }, i) => ({
+        id: previous?.id ?? crypto.randomUUID(), tenant_id: tenantId, period_id: period.id,
+        account_code: row.account_code.trim(), account_name: row.account_name.trim(), account_type: row.account_type,
+        debit_pence: row.debit_pence, credit_pence: row.credit_pence, adjustment_debit_pence: row.adjustment_debit_pence,
+        adjustment_credit_pence: row.adjustment_credit_pence, adjustment_notes: row.adjustment_notes, sort_order: (i + 1) * 10,
+        comparative_debit_pence: row.comparative_debit_pence, comparative_credit_pence: row.comparative_credit_pence,
+        brought_forward: previous?.brought_forward ?? false, source_period_id: previous?.source_period_id ?? null,
+      }));
+      const { data, error } = await supabase.from("trial_balance_entries").upsert(rows, { onConflict: "id" }).select("id");
+      if (error || data?.length !== rows.length) {
+        setUncertainSave(true);
+        throw new Error("Trial balance save not confirmed. Check persisted records before resending.");
+      }
+      const refreshed = await refetchTB();
+      if (!refreshed.isSuccess) {
+        setUncertainSave(true);
+        throw new Error("Trial balance saved but reload failed. Reopen the period before continuing.");
       }
       toast.success("Trial balance saved");
       return true;
@@ -236,7 +245,8 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
     }
     setSaving(true);
     try {
-      const compType = (entityType === "ltd" || entityType === "llp") ? "ct600" : entityType === "partnership" ? "sa800" : "sa100";
+      if (entityType === "charity" || entityType === "trust" || !["ltd", "llp", "sole_trader", "partnership"].includes(entityType)) throw new Error("Use the specialist entity workspace; no generic tax return will be generated for this entity.");
+      const compType = entityType === "ltd" ? "ct600" : (entityType === "partnership" || entityType === "llp") ? "sa800" : "sa100";
       const payload = {
         tenant_id: tenantId,
         period_id: period.id,
@@ -276,6 +286,10 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
     if (!maySave || saving) return;
     setSaving(true);
     try {
+      const controls = await supabase.from("year_end_checks").select("status, notes", { count: "exact" }).eq("tenant_id", tenantId!).eq("client_id", period.client_id).eq("period_id", period.id);
+      if (controls.error || controls.count == null || controls.count === 0 || controls.data.length !== controls.count || !controls.data.every(isDocumentedConfirmation)) throw new Error("Complete and document all accountant confirmations before requesting review.");
+      retainSavedAccounts(tbEntries, existingTB ?? []);
+      if (statementTotals(tbEntries).difference !== 0 || (complianceProfile.comparatives_required && statementTotals(tbEntries, true).difference !== 0)) throw new Error("Reconcile the adjusted and required comparative trial balances before requesting review.");
       if (!await saveAll()) throw new Error("Review submission stopped because source saving was not confirmed.");
       const { error } = await supabase.rpc("mark_accounts_prepared", { p_period_id: period.id });
       if (error) throw error;
@@ -325,6 +339,8 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
         </div>
       </div>
 
+      {uncertainSave && <p role="alert" className="rounded-lg border border-destructive/40 p-4 text-sm">The previous save could not be verified. Reopen the period and reconcile the stored records before continuing.</p>}
+      <p className="text-xs text-muted-foreground">Draft saves preserve existing account rows. Removing a saved account requires a controlled correction workflow. Navigation alone does not complete or approve a step.</p>
       {/* Step indicator */}
       <Card>
         <CardContent className="py-3">
@@ -332,16 +348,14 @@ export function AccountsProductionWizard({ period, onClose }: Props) {
             {STEPS.map((s, i) => (
               <div key={s.key} className="flex items-center flex-shrink-0">
                 <button
-                  disabled={saving} onClick={() => setStep(i)}
+                  disabled={saving} aria-current={i === step ? "step" : undefined} onClick={() => setStep(i)}
                   className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap ${
                     i === step
                       ? "bg-primary text-primary-foreground"
-                      : i < step
-                        ? "bg-[hsl(var(--success))]/10 text-[hsl(var(--success))]"
-                        : "bg-muted text-muted-foreground"
+                      : "bg-muted text-muted-foreground"
                   }`}
                 >
-                  {i < step && <CheckCircle2 className="w-3 h-3" />}
+                  
                   <span>{i + 1}. {s.label}</span>
                 </button>
                 {i < STEPS.length - 1 && <div className="w-3 h-px bg-border mx-0.5" />}
