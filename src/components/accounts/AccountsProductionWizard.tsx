@@ -9,7 +9,7 @@ import { readCutoffWorkpapers } from "@/lib/cutoffWorkpapers";
 import { CutoffWorkpapers } from "./CutoffWorkpapers";
 import { assetSchedule, validateDepreciationDraft } from "@/lib/assetDepreciation";
 import { validPence } from "@/lib/taxWorkpaper";
-import { isDocumentedConfirmation } from "@/lib/accountsConfirmations";
+import { exactConfirmationCoverage, requireReviewScope } from "@/lib/accountsReviewIntegrity";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
@@ -28,6 +28,7 @@ import { EvidenceControlStep } from "./EvidenceControlStep";
 import { AccountsComplianceStep } from "./AccountsComplianceStep";
 import {
   defaultComplianceProfile,
+  evaluateAccountsPreparation,
   type AccountsComplianceProfile,
 } from "@/lib/accountsCompliance";
 import type { Json, Tables } from "@/integrations/supabase/types";
@@ -300,17 +301,35 @@ export function AccountsProductionWizard({ period, onClose, initialStep }: Props
     if (!maySave || saving) return;
     setSaving(true);
     try {
-      const controls = await supabase.from("year_end_checks").select("status, notes", { count: "exact" }).eq("tenant_id", tenantId!).eq("client_id", period.client_id).eq("period_id", period.id);
-      if (controls.error || controls.count == null || controls.count === 0 || controls.data.length !== controls.count || !controls.data.every(isDocumentedConfirmation)) throw new Error("Complete and document all accountant confirmations before requesting review.");
+      const verify=async()=>{
+        const identity=await supabase.auth.getUser();
+        if(identity.error||identity.data.user?.id!==user?.id)throw new Error("Session changed; reopen the accounting period.");
+        const [current,profile,controls]=await Promise.all([
+          supabase.from("accounts_periods").select("id,tenant_id,client_id,period_start,period_end,status").eq("tenant_id",tenantId!).eq("client_id",period.client_id).eq("id",period.id).single(),
+          supabase.from("accounts_compliance_profiles").select("*").eq("tenant_id",tenantId!).eq("period_id",period.id).maybeSingle(),
+          supabase.from("year_end_checks").select("check_key,status,notes",{count:"exact"}).eq("tenant_id",tenantId!).eq("client_id",period.client_id).eq("period_id",period.id).limit(200),
+        ]);
+        if(current.error||!current.data||profile.error||!profile.data)throw new Error("Save the period compliance controls before requesting review.");
+        requireReviewScope({tenantId:tenantId!,clientId:period.client_id,periodId:period.id,start:period.period_start,end:period.period_end},current.data,profile.data);
+        if(controls.error||controls.count==null||controls.data.length!==controls.count||!exactConfirmationCoverage(controls.data).ready)throw new Error("Complete and document every required year-end confirmation before requesting review.");
+        const savedProfile={...profile.data,framework:profile.data.framework as AccountsComplianceProfile["framework"],entity_size:profile.data.entity_size as AccountsComplianceProfile["entity_size"],rounding_basis:profile.data.rounding_basis as AccountsComplianceProfile["rounding_basis"],status:profile.data.status as AccountsComplianceProfile["status"],policy_data:profile.data.policy_data as Record<string,string>,disclosure_checks:profile.data.disclosure_checks as Record<string,boolean>};
+        const failed=evaluateAccountsPreparation(savedProfile,tbEntries,entityType).filter(check=>!check.passed);
+        if(failed.length)throw new Error("Review preparation is incomplete: "+failed.map(check=>check.label).join("; "));
+        return savedProfile;
+      };
+      const currentProfile=await verify();
       const schedule = assetSchedule(assetData.assets, period.period_start, period.period_end);
       if (!schedule.valid || !schedule.totals) throw new Error("Resolve incomplete fixed asset records and accounting depreciation policies before review.");
       validateDepreciationDraft(tbEntries, schedule.totals.charge);
       readCutoffWorkpapers(tbEntries, cutoffScope);
       retainSavedAccounts(tbEntries, existingTB ?? []);
-      requireReconciledTrialBalance(tbEntries, complianceProfile.comparatives_required);
+      requireReconciledTrialBalance(tbEntries, currentProfile.comparatives_required);
       if (!await saveAll()) throw new Error("Review submission stopped because source saving was not confirmed.");
+      await verify();
       const { error } = await supabase.rpc("mark_accounts_prepared", { p_period_id: period.id });
       if (error) throw error;
+      const prepared=await supabase.from("accounts_compliance_profiles").select("status,prepared_by_user_id").eq("tenant_id",tenantId!).eq("period_id",period.id).single();
+      if(prepared.error||prepared.data.status!=="prepared"||prepared.data.prepared_by_user_id!==user?.id){setUncertainSave(true);throw new Error("Prepared status could not be confirmed; reopen and check the saved record.");}
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["accounts-periods"] }),
         queryClient.invalidateQueries({ queryKey: ["accounts-compliance", period.id] }),

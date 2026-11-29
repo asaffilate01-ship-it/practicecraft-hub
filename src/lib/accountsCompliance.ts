@@ -1,4 +1,5 @@
 import type { TBEntry } from "@/components/accounts/TrialBalanceStep";
+import { requireReconciledTrialBalance, statementTotals } from "./accountsDraftMath";
 
 export type AccountsFramework = "frs105" | "frs102_1a";
 export type AccountsEntitySize = "micro" | "small";
@@ -7,6 +8,7 @@ export type AccountsComplianceStatus = "drafting" | "prepared" | "locked" | "reo
 
 export type AccountsComplianceProfile = {
   id?: string;
+  updated_at?: string;
   tenant_id: string;
   period_id: string;
   framework: AccountsFramework;
@@ -94,29 +96,33 @@ export function evaluateAccountsPreparation(
   entries: TBEntry[],
   entityType: string,
 ): PreparationCheck[] {
-  const adjustedDebits = entries.reduce((total, entry) => total + entry.debit_pence + entry.adjustment_debit_pence, 0);
-  const adjustedCredits = entries.reduce((total, entry) => total + entry.credit_pence + entry.adjustment_credit_pence, 0);
-  const policies = profile ? POLICY_FIELDS[profile.framework] : [];
-  const disclosures = profile ? disclosureFields(profile.framework, entityType) : [];
+  let reconciled=false;
+  try{
+    requireReconciledTrialBalance(entries,profile?.comparatives_required===true);
+    reconciled=statementTotals(entries).difference===0&&(!profile?.comparatives_required||statementTotals(entries,true).difference===0);
+  }catch{/* Invalid or incomplete figures cannot pass the preparation gate. */}
+  const knownFramework=!!profile&&Object.prototype.hasOwnProperty.call(POLICY_FIELDS,profile.framework);
+  const policies=knownFramework?POLICY_FIELDS[profile!.framework]:[];
+  const disclosures=knownFramework?disclosureFields(profile!.framework,entityType):[];
 
   return [
-    { key: "setup", label: "Compliance setup saved", passed: Boolean(profile?.id) },
-    { key: "eligibility", label: "Framework eligibility confirmed", passed: Boolean(profile?.framework_eligibility_confirmed) },
-    { key: "trial_balance", label: "Adjusted trial balance exists and balances", passed: entries.length > 0 && adjustedDebits === adjustedCredits },
+    { key: "setup", label: "Compliance setup saved", passed: Boolean(profile?.id && knownFramework) },
+    { key: "eligibility", label: "Framework eligibility confirmed", passed: profile?.framework_eligibility_confirmed === true && knownFramework },
+    { key: "trial_balance", label: "Base, adjustments and required comparatives reconcile independently", passed: reconciled },
     {
       key: "comparatives",
       label: "Comparatives completed or correctly marked not required",
-      passed: Boolean(profile && (!profile.comparatives_required || profile.comparatives_complete)),
+      passed: Boolean(profile && (profile.comparatives_required === false || (profile.comparatives_required === true && profile.comparatives_complete === true))),
     },
     {
       key: "policies",
       label: "Required accounting policies completed",
-      passed: Boolean(profile && policies.every((field) => profile.policy_data[field.key]?.trim())),
+      passed: Boolean(knownFramework && policies.every(field=>typeof profile?.policy_data?.[field.key]==="string"&&profile.policy_data[field.key].trim())),
     },
     {
       key: "disclosures",
       label: "Required disclosure controls completed",
-      passed: Boolean(profile && disclosures.every((field) => profile.disclosure_checks[field.key])),
+      passed: Boolean(knownFramework && disclosures.every(field=>profile?.disclosure_checks?.[field.key]===true)),
     },
   ];
 }

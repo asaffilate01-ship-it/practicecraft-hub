@@ -74,3 +74,23 @@ describe("accounts compliance preparation gates", () => {
     expect(checks.find((check) => check.key === "comparatives")?.passed).toBe(false);
   });
 });
+
+describe("independent financial reconciliation",()=>{
+  it("rejects offsetting base and adjustment imbalances despite equal combined totals",()=>{
+    const rows=balancedEntries.map((row,i)=>i===0?{...row,debit_pence:90000,adjustment_debit_pence:10000}:row);
+    expect(evaluateAccountsPreparation(completeProfile("frs105"),rows,"ltd").find(c=>c.key==="trial_balance")?.passed).toBe(false);
+  });
+  it("rejects required comparative imbalances and invalid monetary values",()=>{
+    const profile=completeProfile("frs105");
+    for(const patch of [{comparative_debit_pence:79999},{debit_pence:-1},{debit_pence:1.5}]){
+      const rows=balancedEntries.map((row,i)=>i===0?{...row,...patch}:row);
+      expect(evaluateAccountsPreparation(profile,rows,"ltd").find(c=>c.key==="trial_balance")?.passed).toBe(false);
+    }
+  });
+  it("requires actual boolean disclosure attestations and known framework",()=>{
+    const profile=completeProfile("frs105");
+    const invalid={...profile,disclosure_checks:{...profile.disclosure_checks,entity_eligibility:"false" as unknown as boolean}};
+    expect(evaluateAccountsPreparation(invalid,balancedEntries,"ltd").find(c=>c.key==="disclosures")?.passed).toBe(false);
+    expect(evaluateAccountsPreparation({...profile,framework:"unknown" as AccountsComplianceProfile["framework"]},balancedEntries,"ltd").find(c=>c.key==="setup")?.passed).toBe(false);
+  });
+});

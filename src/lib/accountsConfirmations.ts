@@ -13,6 +13,8 @@ const questions: Record<string, string> = {
   disclosures: "Confirm applicable accounting framework, entity eligibility, related parties, dividends, share capital, going concern, post-period events and required disclosures.",
 };
 
+export const requiredConfirmationKeys=Object.freeze(Object.keys(questions));
+
 export function confirmationQuestion(key: string, title: string): string {
   return questions[key] ?? `Confirm the evidence and conclusion for: ${title}`;
 }
