@@ -1,12 +1,4 @@
-import {
-  LayoutDashboard, Users, CheckSquare, BookOpen, Receipt, Wallet,
-  FileText, Building2, ShieldCheck, CreditCard, FolderOpen, BarChart3,
-  Settings, ChevronLeft, FilePlus2, Send, Briefcase,
-  Landmark, Zap, UserPlus, ClipboardList, FileQuestion, PenTool,
-  Eye, Crown, ChevronDown, HardHat, TrendingUp, Code2, PiggyBank,
-  Globe, CalendarDays, Upload, FileSpreadsheet,
-  ScanSearch,
-} from "lucide-react";
+import { ChevronLeft, ChevronDown } from "lucide-react";
 import { NavLink } from "@/components/NavLink";
 import { useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
@@ -18,116 +10,17 @@ import { useAuth } from "@/contexts/AuthContext";
 import { usePracticeBranding } from "@/practice/branding/PracticeBrandingProvider";
 import { usePracticeFeatures } from "@/practice/features/PracticeFeaturesProvider";
 import { TenantSwitcher } from "@/practice/components/TenantSwitcher";
-import { buildStaffSession, canUseModule } from "@/practice/auth/staffSession";
+import { buildStaffSession } from "@/practice/auth/staffSession";
 
-type NavItem = {
-  title: string;
-  url: string;
-  icon: typeof LayoutDashboard;
-  permission?: [string, string];
-  featureKey?: string;
-  moduleKey?: string;
-};
-
-type NavGroup = {
-  label: string;
-  items: NavItem[];
-  defaultOpen?: boolean;
-};
-
-const navGroups: NavGroup[] = [
-  {
-    label: "Core",
-    defaultOpen: true,
-    items: [
-      { title: "Overview", url: "/", icon: LayoutDashboard },
-      { title: "Practice analytics", url: "/analytics", icon: BarChart3, permission: ["reports", "view"] },
-      { title: "Clients", url: "/clients", icon: Users, permission: ["clients", "view"], featureKey: "clients", moduleKey: "clients" },
-      { title: "Tasks", url: "/tasks", icon: CheckSquare, permission: ["tasks", "view"], featureKey: "tasks", moduleKey: "tasks" },
-      { title: "Client Onboarding", url: "/client-onboarding", icon: UserPlus, permission: ["clients", "view"], featureKey: "clients", moduleKey: "clients" },
-    ],
-  },
-  {
-    label: "Bookkeeping",
-    items: [
-      { title: "Bookkeeping", url: "/bookkeeping", icon: BookOpen, permission: ["ledger", "view"], featureKey: "bookkeeping", moduleKey: "bookkeeping" },
-      { title: "Bank Feeds", url: "/bank-feeds", icon: Landmark, permission: ["ledger", "view"], featureKey: "bookkeeping", moduleKey: "bookkeeping" },
-      { title: "Receipt Reviews", url: "/receipt-reviews", icon: ScanSearch, permission: ["ledger", "view"], featureKey: "bookkeeping", moduleKey: "bookkeeping" },
-      { title: "Auto-Categorise", url: "/categorisation-rules", icon: Zap, permission: ["ledger", "view"], featureKey: "bookkeeping", moduleKey: "bookkeeping" },
-      { title: "Quick Entry", url: "/invoice-entry", icon: BookOpen, permission: ["ledger", "view"], featureKey: "bookkeeping", moduleKey: "bookkeeping" },
-      { title: "Multi-Currency", url: "/multi-currency", icon: Globe, permission: ["ledger", "view"], featureKey: "bookkeeping", moduleKey: "bookkeeping" },
-      { title: "TB Import", url: "/import", icon: Upload, permission: ["ledger", "view"], featureKey: "bookkeeping", moduleKey: "bookkeeping" },
-    ],
-  },
-  {
-    label: "Compliance",
-    items: [
-      { title: "VAT (MTD)", url: "/vat", icon: Receipt, permission: ["vat", "view"], featureKey: "vat", moduleKey: "vat" },
-      { title: "Payroll (RTI)", url: "/payroll", icon: Wallet, permission: ["payroll", "view"], featureKey: "payroll", moduleKey: "payroll" },
-      { title: "Accounts", url: "/accounts", icon: FileText, permission: ["accounts", "view"], featureKey: "accounts", moduleKey: "accounts" },
-      { title: "AI Review Centre", url: "/review-centre", icon: ScanSearch, permission: ["accounts", "view"], featureKey: "accounts", moduleKey: "accounts" },
-      { title: "Self Assessment", url: "/self-assessment", icon: FileText, permission: ["accounts", "view"], featureKey: "accounts", moduleKey: "accounts" },
-      { title: "Charities & Gift Aid", url: "/charities", icon: Landmark, permission: ["accounts", "view"], featureKey: "accounts", moduleKey: "accounts" },
-      { title: "Partnerships & LLPs", url: "/partnerships", icon: Users, permission: ["accounts", "view"], featureKey: "accounts", moduleKey: "accounts" },
-      { title: "Corporation Tax", url: "/corporation-tax", icon: FileText, permission: ["accounts", "view"], featureKey: "accounts", moduleKey: "accounts" },
-      { title: "CIS", url: "/cis", icon: HardHat, permission: ["accounts", "view"], featureKey: "accounts", moduleKey: "accounts" },
-      { title: "MTD IT (ITSA)", url: "/itsa", icon: TrendingUp, permission: ["accounts", "view"], featureKey: "accounts", moduleKey: "accounts" },
-      { title: "iXBRL Tagging", url: "/ixbrl", icon: Code2, permission: ["accounts", "view"], featureKey: "accounts", moduleKey: "accounts" },
-      { title: "Pensions", url: "/pensions", icon: PiggyBank, permission: ["payroll", "view"], featureKey: "payroll", moduleKey: "payroll" },
-      { title: "Company Secretarial", url: "/secretarial", icon: Building2, permission: ["secretarial", "view"], featureKey: "secretarial", moduleKey: "secretarial" },
-      { title: "Incorporations", url: "/incorporations", icon: FilePlus2, permission: ["incorporations", "view"], featureKey: "incorporations", moduleKey: "incorporations" },
-    ],
-  },
-  {
-    label: "Risk & Submissions",
-    items: [
-      { title: "Regulatory Readiness", url: "/regulatory-readiness", icon: ShieldCheck, permission: ["submissions", "view"], featureKey: "submissions", moduleKey: "submissions" },
-      { title: "AML / KYC", url: "/aml", icon: ShieldCheck, permission: ["aml", "view"], featureKey: "kyc_aml", moduleKey: "kyc_aml" },
-      { title: "AML Monitoring", url: "/aml/monitoring", icon: Eye, permission: ["aml", "view"], featureKey: "kyc_aml", moduleKey: "kyc_aml" },
-      { title: "Submissions", url: "/submissions", icon: Send, permission: ["submissions", "view"], featureKey: "submissions", moduleKey: "submissions" },
-    ],
-  },
-  {
-    label: "Billing & Documents",
-    items: [
-      { title: "Billing", url: "/billing", icon: CreditCard, permission: ["billing", "view"], featureKey: "billing", moduleKey: "billing" },
-      { title: "Proposals", url: "/proposals", icon: FileSpreadsheet, permission: ["billing", "view"], featureKey: "billing", moduleKey: "billing" },
-      { title: "Documents", url: "/documents", icon: FolderOpen, permission: ["documents", "view"], featureKey: "documents", moduleKey: "documents" },
-      { title: "Doc Requests", url: "/documents/requests", icon: FileQuestion, permission: ["documents", "view"], featureKey: "documents", moduleKey: "documents" },
-      { title: "e-Signatures", url: "/documents/signatures", icon: PenTool, permission: ["documents", "view"], featureKey: "documents", moduleKey: "documents" },
-    ],
-  },
-  {
-    label: "Productivity",
-    items: [
-      { title: "Time Recording", url: "/time", icon: ClipboardList, permission: ["tasks", "view"], featureKey: "tasks", moduleKey: "tasks" },
-      { title: "Calendar", url: "/calendar", icon: CalendarDays, featureKey: "practice_mgmt", moduleKey: "practice_mgmt" },
-      { title: "Reports", url: "/reports", icon: BarChart3, permission: ["reports", "view"], featureKey: "reports", moduleKey: "reports" },
-    ],
-  },
-  {
-    label: "Practice",
-    items: [
-      { title: "Practice", url: "/practice", icon: Briefcase, permission: ["settings", "view"], featureKey: "practice_mgmt", moduleKey: "practice_mgmt" },
-      { title: "CH Wizard", url: "/practice/integrations/companies-house", icon: Building2, permission: ["secretarial", "view"], featureKey: "secretarial", moduleKey: "secretarial" },
-      { title: "HMRC Wizard", url: "/practice/integrations/hmrc", icon: Receipt, permission: ["vat", "view"], featureKey: "vat", moduleKey: "vat" },
-      { title: "Audit Log", url: "/practice/audit-log", icon: ClipboardList, permission: ["settings", "view"], featureKey: "practice_mgmt", moduleKey: "practice_mgmt" },
-      { title: "Tenant Onboarding", url: "/practice/onboarding", icon: FilePlus2, permission: ["settings", "view"], featureKey: "practice_mgmt", moduleKey: "practice_mgmt" },
-    ],
-  },
-];
-
-const bottomNav: NavItem[] = [
-  { title: "Admin", url: "/admin", icon: Crown, permission: ["settings", "view"] },
-  { title: "Settings", url: "/settings", icon: Settings, permission: ["settings", "view"] },
-];
+import { navGroups, bottomNav, canOpenWorkspace, visibleWorkspaces, activeWorkspacePath, type NavItem } from "@/lib/practiceNavigation";
 
 interface AppSidebarProps {
   onNavigate?: () => void;
+  defaultCollapsed?: boolean;
 }
 
-export function AppSidebar({ onNavigate }: AppSidebarProps) {
-  const [collapsed, setCollapsed] = useState(false);
+export function AppSidebar({ onNavigate, defaultCollapsed = false }: AppSidebarProps) {
+  const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [navSearch, setNavSearch] = useState("");
   const { pathname } = useLocation();
   const { can, loading, role, tenantId, userKind } = usePermissions();
@@ -142,7 +35,8 @@ export function AppSidebar({ onNavigate }: AppSidebarProps) {
   );
 
   useEffect(() => {
-    const group = navGroups.find(group => group.items.some(item => item.url === pathname));
+    const active = activeWorkspacePath(pathname,navGroups.flatMap(group=>group.items.map(item=>item.url)));
+    const group = navGroups.find(group => group.items.some(item => item.url === active));
     if (group) setOpenGroups(previous => ({ ...previous, [group.label]: true }));
   }, [pathname]);
 
@@ -150,13 +44,10 @@ export function AppSidebar({ onNavigate }: AppSidebarProps) {
     setOpenGroups((prev) => ({ ...prev, [label]: !prev[label] }));
   };
 
-  const isVisible = (item: NavItem) => {
-    if (item.url === "/admin" && !isPracticeAdministrator({ userId: user?.id, tenantId, role, userKind, loading, canViewSettings: can("settings", "view") })) return false;
-    if (item.permission && !can(item.permission[0], item.permission[1])) return false;
-    if (item.featureKey && features[item.featureKey] !== true) return false;
-    if (item.moduleKey && !canUseModule(session.role, item.moduleKey)) return false;
-    return true;
-  };
+  const access={can,features,role:session.role,staff:!!user&&!!tenantId&&!!role&&!loading&&userKind==="staff",administrator:isPracticeAdministrator({userId:user?.id,tenantId,role,userKind,loading,canViewSettings:can("settings","view")})};
+  const isVisible=(item:NavItem)=>canOpenWorkspace(item,access);
+  const activePath=activeWorkspacePath(pathname,visibleWorkspaces(access).map(item=>item.url));
+  useEffect(()=>{if(!onNavigate)setCollapsed(defaultCollapsed);},[defaultCollapsed,onNavigate]);
 
   const visibleBottomNav = bottomNav.filter(isVisible);
 
@@ -167,14 +58,14 @@ export function AppSidebar({ onNavigate }: AppSidebarProps) {
   return (
     <aside
       className={cn(
-        "flex flex-col h-screen bg-sidebar text-sidebar-foreground border-r border-sidebar-border transition-all duration-300 sticky top-0",
-        collapsed ? "w-16" : "w-60"
+        "flex flex-col h-dvh max-h-dvh shrink-0 bg-sidebar text-sidebar-foreground border-r border-sidebar-border transition-all duration-300 sticky top-0",
+        onNavigate ? "w-full" : collapsed ? "w-16" : "w-60"
       )}
     >
       {/* Logo / Branding */}
-      <div className="flex items-center gap-3 px-4 h-16 border-b border-sidebar-border shrink-0">
+      <div className="flex items-center gap-3 px-3 h-16 border-b border-sidebar-border shrink-0">
         {branding?.logoUrl ? (
-          <img src={branding.logoUrl} alt={branding.practiceName} className="h-8 object-contain shrink-0" />
+          <img src={branding.logoUrl} alt={branding.practiceName} className={cn("h-8 object-contain shrink-0",collapsed?"max-w-8":"max-w-[9rem]")} />
         ) : (
           <div className="w-9 h-9 rounded-xl bg-sidebar-primary flex items-center justify-center shrink-0 font-bold text-lg text-sidebar-primary-foreground" style={{ fontFamily: "Georgia, serif" }}>
             {branding?.practiceName?.slice(0, 1).toUpperCase() || "T"}
@@ -188,7 +79,7 @@ export function AppSidebar({ onNavigate }: AppSidebarProps) {
             <p className="mt-0.5 text-[9px] uppercase tracking-[0.18em] text-sidebar-foreground/45">Practice & accounts</p>
           </div>
         )}
-        {!onNavigate && (
+        {!onNavigate && !collapsed && (
           <button
             aria-label={collapsed ? "Expand navigation" : "Collapse navigation"}
             onClick={() => setCollapsed(!collapsed)}
@@ -211,7 +102,8 @@ export function AppSidebar({ onNavigate }: AppSidebarProps) {
 
       {!collapsed && <div className="px-3 py-3"><input aria-label="Find a workspace" placeholder="Find a workspace…" value={navSearch} onChange={event => setNavSearch(event.target.value)} className="w-full rounded-lg border border-sidebar-border bg-sidebar-accent px-3 py-2.5 text-sm text-sidebar-accent-foreground placeholder:text-sidebar-foreground/60 focus:outline-none focus:ring-2 focus:ring-sidebar-ring" /></div>}
       {/* Main nav */}
-      <nav className="flex-1 overflow-y-auto py-2 px-2 space-y-1">
+      <nav className="flex-1 overflow-y-auto py-2 px-2 space-y-1" aria-label="Practice workspaces">
+        {collapsed && !onNavigate && <button type="button" aria-label="Expand navigation" onClick={()=>setCollapsed(false)} className="flex min-h-11 w-full items-center justify-center rounded-lg hover:bg-sidebar-accent"><ChevronLeft className="h-4 w-4 rotate-180"/></button>}
         {loading ? (
           <div className="space-y-2 px-3 py-2">
             {Array.from({ length: 6 }).map((_, i) => (
@@ -230,11 +122,11 @@ export function AppSidebar({ onNavigate }: AppSidebarProps) {
                 <NavLink
                   key={item.url}
                   to={item.url}
-                  end={item.url === "/"}
+                  end={activePath!==item.url || item.url==="/"}
                   onClick={handleNavClick}
-                  className="flex items-center justify-center p-2 rounded-lg text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground transition-colors"
-                  activeClassName="bg-sidebar-primary text-sidebar-primary-foreground font-semibold shadow-sm"
-                  title={item.title}
+                  className="flex items-center justify-center min-h-11 p-2 rounded-lg text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground transition-colors"
+                  activeClassName={activePath===item.url?"bg-sidebar-primary text-sidebar-primary-foreground font-semibold shadow-sm":""}
+                  title={item.title} aria-label={item.title}
                 >
                   <item.icon className="w-4 h-4 shrink-0" />
                 </NavLink>
@@ -257,10 +149,10 @@ export function AppSidebar({ onNavigate }: AppSidebarProps) {
                       <NavLink
                         key={item.url}
                         to={item.url}
-                        end={item.url === "/"}
+                        end={activePath!==item.url || item.url==="/"}
                         onClick={handleNavClick}
-                        className="flex items-center gap-3 px-3 py-2 rounded-lg text-sm text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground transition-colors"
-                        activeClassName="bg-sidebar-primary text-sidebar-primary-foreground font-semibold shadow-sm"
+                        className="flex items-center gap-3 min-h-11 px-3 py-2 rounded-lg text-sm text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground transition-colors"
+                        activeClassName={activePath===item.url?"bg-sidebar-primary text-sidebar-primary-foreground font-semibold shadow-sm":""}
                       >
                         <item.icon className="w-4 h-4 shrink-0" />
                         <span>{item.title}</span>
@@ -288,12 +180,13 @@ export function AppSidebar({ onNavigate }: AppSidebarProps) {
           <NavLink
             key={item.url}
             to={item.url}
+            aria-label={item.title}
             onClick={handleNavClick}
             className={cn(
-              "flex items-center gap-3 px-3 py-2 rounded-lg text-sm text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground transition-colors",
+              "flex items-center gap-3 min-h-11 px-3 py-2 rounded-lg text-sm text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground transition-colors",
               collapsed && "justify-center"
             )}
-            activeClassName="bg-sidebar-primary text-sidebar-primary-foreground font-semibold shadow-sm"
+            activeClassName={activePath===item.url?"bg-sidebar-primary text-sidebar-primary-foreground font-semibold shadow-sm":""}
           >
             <item.icon className="w-4 h-4 shrink-0" />
             {!collapsed && <span>{item.title}</span>}
