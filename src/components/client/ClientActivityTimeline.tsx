@@ -3,6 +3,8 @@ import { CheckCircle2, FileText, History, Send, Upload } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { supabase } from "@/integrations/supabase/client";
+import { useWorkspaceNavigation } from "@/hooks/useWorkspaceNavigation";
+import { Button } from "@/components/ui/button";
 
 type Activity = {
   id: string;
@@ -22,14 +24,17 @@ const iconByKind = {
 const humanise = (value: string) => value.split("_").join(" ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 
 export function ClientActivityTimeline({ clientId }: { clientId: string }) {
-  const { data = [], isLoading } = useQuery({
-    queryKey: ["client-activity-timeline", clientId],
+  const nav=useWorkspaceNavigation();
+  const permissions={event:nav.hasWorkspace("/practice/audit-log"),task:nav.hasWorkspace("/tasks"),document:nav.hasWorkspace("/documents"),submission:nav.hasWorkspace("/submissions")};
+  const allowed=nav.hasWorkspace("/clients");
+  const query = useQuery({
+    queryKey: ["client-activity-timeline", nav.tenantId,nav.user?.id,clientId,permissions],
     queryFn: async () => {
       const [events, tasks, documents, submissions] = await Promise.all([
-        supabase.from("event_logs").select("id,event_type,source,created_at").eq("client_id", clientId).order("created_at", { ascending: false }).limit(8),
-        supabase.from("tasks").select("id,title,status,created_at,completed_at").eq("client_id", clientId).order("created_at", { ascending: false }).limit(6),
-        supabase.from("documents").select("id,filename,document_type,status,created_at").eq("client_id", clientId).order("created_at", { ascending: false }).limit(6),
-        supabase.from("submission_jobs").select("id,submission_type,status,created_at").eq("client_id", clientId).order("created_at", { ascending: false }).limit(6),
+        permissions.event?supabase.from("event_logs").select("id,event_type,source,created_at").eq("tenant_id",nav.tenantId!).eq("client_id", clientId).order("created_at", { ascending: false }).limit(8):Promise.resolve({data:[],error:null}),
+        permissions.task?supabase.from("tasks").select("id,title,status,created_at,completed_at").eq("tenant_id",nav.tenantId!).eq("client_id", clientId).order("created_at", { ascending: false }).limit(6):Promise.resolve({data:[],error:null}),
+        permissions.document?supabase.from("documents").select("id,filename,document_type,status,created_at").eq("tenant_id",nav.tenantId!).eq("client_id", clientId).order("created_at", { ascending: false }).limit(6):Promise.resolve({data:[],error:null}),
+        permissions.submission?supabase.from("submission_jobs").select("id,submission_type,status,created_at").eq("tenant_id",nav.tenantId!).eq("client_id", clientId).order("created_at", { ascending: false }).limit(6):Promise.resolve({data:[],error:null}),
       ]);
 
       const activity: Activity[] = [
@@ -39,20 +44,23 @@ export function ClientActivityTimeline({ clientId }: { clientId: string }) {
         ...(submissions.data ?? []).map((item) => ({ id: `submission-${item.id}`, title: humanise(item.submission_type), detail: `Submission · ${humanise(item.status)}`, createdAt: item.created_at, kind: "submission" as const })),
       ];
 
-      return activity.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()).slice(0, 12);
+      return {rows:activity.sort((a,b)=>new Date(b.createdAt).getTime()-new Date(a.createdAt).getTime()).slice(0,12),incomplete:[events,tasks,documents,submissions].some(q=>!!q.error)};
     },
-    enabled: !!clientId,
+    enabled: allowed&&!!clientId&&Object.values(permissions).some(Boolean),
     staleTime: 30_000,
   });
 
+  const data=query.isSuccess&&!query.isError?query.data.rows:[];
+  if(!allowed||!Object.values(permissions).some(Boolean))return null;
   return (
     <Card className="workspace-panel">
       <CardHeader className="pb-3"><CardTitle className="flex items-center gap-2 text-base"><History className="h-4 w-4" /> Client activity</CardTitle></CardHeader>
       <CardContent>
-        {isLoading ? (
+        {(query.isError||query.data?.incomplete)&&<p role="alert" className="text-sm mb-3">Some activity could not be loaded. <Button variant="outline" size="sm" onClick={()=>void query.refetch()}>Retry</Button></p>}
+        {query.isLoading ? (
           <div className="space-y-3">{Array.from({ length: 4 }).map((_, index) => <Skeleton key={index} className="h-12 rounded-xl" />)}</div>
-        ) : !data.length ? (
-          <div className="flex min-h-44 flex-col items-center justify-center text-center"><FileText className="h-8 w-8 text-muted-foreground/35" /><p className="mt-3 text-sm font-semibold">No recorded activity yet</p><p className="mt-1 text-xs text-muted-foreground">Tasks, documents, submissions and audit events will appear here.</p></div>
+        ) : query.isError ? null : !data.length ? (
+          <div className="flex min-h-44 flex-col items-center justify-center text-center"><FileText className="h-8 w-8 text-muted-foreground/35" /><p className="mt-3 text-sm font-semibold">No visible activity</p><p className="mt-1 text-xs text-muted-foreground">Tasks, documents, submissions and audit events will appear here.</p></div>
         ) : (
           <ol className="space-y-1">
             {data.map((item, index) => {

@@ -87,7 +87,9 @@ export default function DocumentRequests(){
   const {user}=useAuth();
   const {tenantId,userKind,loading,can}=usePermissions();
   const {selectedClientId}=useClientContext();
-  const [params]=useSearchParams();
+  const [params,setParams]=useSearchParams();
+  const requestedId=params.get("request");
+  const validRequestedId=!!requestedId&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestedId);
   const clientScope=selectedClientId||params.get("client")||null;
   const allowed=!!tenantId&&!!user&&!loading&&userKind==="staff"&&can("documents","view");
   const mayManage=allowed&&can("documents","upload");
@@ -121,10 +123,18 @@ export default function DocumentRequests(){
     if(result.error||result.count==null)throw result.error??new Error("Request list unavailable.");
     return {rows:result.data,count:result.count};
   }});
+  const requested=useQuery({queryKey:["document-requests","direct",tenantId,user?.id,clientScope,requestedId,allowed],enabled:allowed&&validRequestedId,queryFn:async()=>{
+    let q=supabase.from("document_requests").select("id,tenant_id,client_id,title,description,document_types,status,due_date,updated_at,completed_at,clients(legal_name)").eq("tenant_id",tenantId!).eq("id",requestedId!);
+    if(clientScope)q=q.eq("client_id",clientScope);
+    const result=await q.maybeSingle();
+    if(result.error)throw result.error;
+    return result.data;
+  }});
   const ready=requests.isSuccess&&!requests.isError;
   const rows=ready?requests.data.rows:[];
   const options=clients.isSuccess&&!clients.isError?clients.data:[];
-  const selected=rows.find(row=>row.id===selectedId);
+  const selected=selectedId?rows.find(row=>row.id===selectedId):requested.isSuccess&&!requested.isError&&requestedId?requested.data:null;
+  const clearRequested=()=>{const next=new URLSearchParams(params);next.delete("request");setParams(next);setSelectedId(null);};
   const visible=rows.filter(row=>(row.title+" "+(row.clients?.legal_name??"")).toLowerCase().includes(search.trim().toLowerCase()));
   const refresh=async()=>{await Promise.all([qc.invalidateQueries({queryKey:["document-requests"]}),qc.invalidateQueries({queryKey:["portal-home-totals"]}),qc.invalidateQueries({queryKey:["home-portal-doc-requests"]}),qc.invalidateQueries({queryKey:["portal-evidence-requests"]})]);};
   const create=useMutation({mutationFn:async()=>{
@@ -145,8 +155,9 @@ export default function DocumentRequests(){
     {clients.isError&&<div role="alert" className="text-sm">Client options unavailable. <Button variant="outline" onClick={()=>void clients.refetch()}>Retry</Button></div>}
     <div className="flex flex-wrap gap-3 items-center"><Input className="w-full sm:max-w-sm" aria-label="Search document requests" placeholder="Search requests or clients" value={search} onChange={e=>setSearch(e.target.value)}/><Select value={filter} onValueChange={v=>{setFilter(v);setSelectedId(null);}}><SelectTrigger className="w-full sm:w-48"><SelectValue/></SelectTrigger><SelectContent>{[["open","Outstanding"],["all","All recorded statuses"],["fulfilled","Fulfilled"],["cancelled","Cancelled"]].map(([id,label])=><SelectItem value={id} key={id}>{label}</SelectItem>)}</SelectContent></Select></div>
     {requests.isError?<div role="alert" className="rounded border p-4">Request list unavailable. <Button variant="outline" onClick={()=>void requests.refetch()}>Retry</Button></div>:!ready?<p role="status">Loading requests…</p>:<Card className="workspace-panel"><CardHeader><CardTitle className="text-base">Request history</CardTitle><CardDescription>Showing {rows.length} of {requests.data.count} accessible records in this filter.</CardDescription></CardHeader><CardContent className="space-y-2">
-      {visible.length===0?<p className="text-sm text-muted-foreground">No matching requests visible.</p>:visible.map(row=><div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border p-3" key={row.id}><div className="flex-1 min-w-[12rem]"><p className="text-sm font-medium break-words">{row.title}</p><p className="text-xs text-muted-foreground">{row.clients?.legal_name??"Client unavailable"} · {row.due_date?"Due "+row.due_date:"No recorded due date"}</p><p className="mt-1 text-xs break-words">{row.document_types.map(requestCategoryLabel).join(", ")||"General evidence"}</p></div><Badge variant="outline">{statusLabel(row.status)}</Badge><Button size="sm" variant={selectedId===row.id?"default":"outline"} onClick={()=>setSelectedId(row.id)}>Review evidence</Button></div>)}
+      {visible.length===0?<p className="text-sm text-muted-foreground">No matching requests visible.</p>:visible.map(row=><div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border p-3" key={row.id}><div className="flex-1 min-w-[12rem]"><p className="text-sm font-medium break-words">{row.title}</p><p className="text-xs text-muted-foreground">{row.clients?.legal_name??"Client unavailable"} · {row.due_date?"Due "+row.due_date:"No recorded due date"}</p><p className="mt-1 text-xs break-words">{row.document_types.map(requestCategoryLabel).join(", ")||"General evidence"}</p></div><Badge variant="outline">{statusLabel(row.status)}</Badge><Button size="sm" variant={selectedId===row.id?"default":"outline"} onClick={()=>{if(requestedId){const next=new URLSearchParams(params);next.delete("request");setParams(next);}setSelectedId(row.id);}}>Review evidence</Button></div>)}
     </CardContent></Card>}
+    {requestedId&&<div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3 text-sm"><span role="status">{!validRequestedId||requested.isError||requested.isSuccess&&!requested.data?"Requested record unavailable in this client scope.":requested.isSuccess?"Showing the exact request from your work queue.":"Loading requested record…"}</span><div className="flex gap-2">{requested.isError&&<Button variant="outline" size="sm" onClick={()=>void requested.refetch()}>Retry</Button>}<Button variant="outline" size="sm" onClick={clearRequested}>Close requested record</Button></div></div>}
     {selected&&<RequestReview key={scopeKey+":"+selected.id+":"+selected.updated_at+":"+mayManage} request={selected} userId={user!.id} mayManage={mayManage} onChanged={refresh}/>}
     <Dialog open={createOpen&&mayManage} onOpenChange={value=>{if(!create.isPending)setCreateOpen(value);}}><DialogContent className="sm:max-w-lg max-h-[90dvh] overflow-y-auto"><DialogHeader><DialogTitle>Create portal document request</DialogTitle></DialogHeader><div className="space-y-4">
       <div className="space-y-1"><label className="text-sm font-medium">Client</label><Select value={clientId} onValueChange={setClientId} disabled={!!clientScope||create.isPending}><SelectTrigger><SelectValue placeholder="Choose client"/></SelectTrigger><SelectContent>{options.map(c=><SelectItem value={c.id} key={c.id}>{c.legal_name}</SelectItem>)}</SelectContent></Select></div>

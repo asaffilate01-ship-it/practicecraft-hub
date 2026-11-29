@@ -3,6 +3,7 @@ import { supabase } from '@/integrations/supabase/client';
 import { usePermissions } from '@/hooks/usePermissions';
 import { useAuth } from '@/contexts/AuthContext';
 import type { Operation } from '@/lib/practiceOperations';
+import {exactTaskHref,clientWorkspaceHref} from '@/lib/clientWorkspaceNavigation';
 
 export function usePracticeOperations() {
   const { tenantId, can, loading, userKind } = usePermissions();
@@ -20,11 +21,11 @@ export function usePracticeOperations() {
         if (module === 'tasks') {
           const { data, error } = await supabase.from('tasks').select('id,title,status,due_date,client_id').eq('tenant_id', tenantId!).order('due_date').limit(500);
           if (error) throw error;
-          data.forEach(r => rows.push({ id: `task:${r.id}`, source: 'Tasks', title: r.title, status: r.status, dueDate: r.due_date, clientId: r.client_id, href: '/tasks' }));
+          data.forEach(r => rows.push({ id: `task:${r.id}`, source: 'Tasks', title: r.title, status: r.status, dueDate: r.due_date, clientId: r.client_id, href: exactTaskHref(r.id,r.client_id) }));
         } else if (module === 'documents') {
           const { data, error } = await supabase.from('document_requests').select('id,title,status,due_date,client_id').eq('tenant_id', tenantId!).order('due_date').limit(500);
           if (error) throw error;
-          data.forEach(r => rows.push({ id: `document:${r.id}`, source: 'Documents', title: r.title, status: r.status, dueDate: r.due_date, clientId: r.client_id, href: '/documents/requests' }));
+          data.forEach(r => rows.push({ id: `document:${r.id}`, source: 'Documents', title: r.title, status: r.status, dueDate: r.due_date, clientId: r.client_id, href: clientWorkspaceHref('/documents/requests',r.client_id)+'&request='+encodeURIComponent(r.id) }));
         } else if (module === 'accounts') {
           const { data, error } = await supabase.from('accounts_periods').select('id,period_end,status,filing_deadline,client_id').eq('tenant_id', tenantId!).order('filing_deadline').limit(500);
           if (error) throw error;

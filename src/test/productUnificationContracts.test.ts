@@ -6,10 +6,11 @@ const read = (path: string) => readFileSync(path, "utf8");
 describe("product unification contracts", () => {
   const app = read("src/App.tsx");
   const sidebar = read("src/components/layout/AppSidebar.tsx");
+  const navigation = read("src/lib/practiceNavigation.ts");
   const companiesHouse = read("supabase/functions/companies-house/index.ts");
 
   it("routes the sidebar entry to a real company secretarial portfolio", () => {
-    expect(sidebar).toContain('url: "/secretarial"');
+    expect(navigation).toContain('url: "/secretarial"');
     expect(app).toContain('path="/secretarial"');
     expect(app).toContain('path="/secretarial/companies/:clientId"');
     expect(read("src/pages/Secretarial.tsx")).toContain("<CompanyPortfolio />");
@@ -21,8 +22,9 @@ describe("product unification contracts", () => {
   });
 
   it("provides one human-controlled AI review entry point", () => {
-    expect(sidebar).toContain('title: "AI Review Centre"');
-    expect(sidebar).toContain('url: "/review-centre"');
+    expect(navigation).toContain('title: "AI Review Centre"');
+    expect(sidebar).toContain('canOpenWorkspace');
+    expect(navigation).toContain('url: "/review-centre"');
     expect(app).toContain('path="/review-centre"');
     expect(read("src/pages/AccountsIntelligence.tsx")).toContain("Suggestions require human approval");
   });
@@ -39,7 +41,9 @@ describe("product unification contracts", () => {
     const clientBar = read("src/components/layout/ClientWorkspaceBar.tsx");
     expect(layout).toContain("<ClientWorkspaceBar />");
     expect(clientBar).toContain("selectedClientId");
-    expect(clientBar).toContain("entityRoutes");
+    expect(clientBar).toContain("clientWorkspacePaths");
+    expect(clientBar).toContain("clientWorkspaceHref");
+    expect(read("src/lib/clientWorkspaceNavigation.ts")).toContain("entityPaths");
     expect(read("src/pages/ClientDetail.tsx")).toContain("<ClientActivityTimeline");
   });
 
