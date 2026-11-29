@@ -5,14 +5,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { AccountsRoundingBasis } from "@/lib/accountsCompliance";
 import { AccountsPdfPreview } from "./AccountsPdfPreview";
 import type { TBEntry } from "./TrialBalanceStep";
-
-function currentBalance(entry: TBEntry) {
-  return entry.debit_pence + entry.adjustment_debit_pence - entry.credit_pence - entry.adjustment_credit_pence;
-}
-
-function comparativeBalance(entry: TBEntry) {
-  return (entry.comparative_debit_pence ?? 0) - (entry.comparative_credit_pence ?? 0);
-}
+import { presentedBalance, statementTotals, validateTrialBalance } from "@/lib/accountsDraftMath";
 
 function formattedAmount(pence: number, roundingBasis: AccountsRoundingBasis) {
   const divisor = roundingBasis === "thousands" ? 100_000 : 100;
@@ -49,8 +42,8 @@ function StatementSection({ title, items, total, comparativeTotal, totalLabel, r
       {items.map((entry) => (
         <TableRow key={`${entry.account_code}-${entry.account_name}`}>
           <TableCell className="pl-6 text-sm">{entry.account_name}</TableCell>
-          <TableCell className="text-right font-mono text-sm">{formattedAmount(Math.abs(currentBalance(entry)), roundingBasis)}</TableCell>
-          {showComparatives && <TableCell className="text-right font-mono text-sm text-muted-foreground">{formattedAmount(Math.abs(comparativeBalance(entry)), roundingBasis)}</TableCell>}
+          <TableCell className="text-right font-mono text-sm">{formattedAmount(presentedBalance(entry), roundingBasis)}</TableCell>
+          {showComparatives && <TableCell className="text-right font-mono text-sm text-muted-foreground">{formattedAmount(presentedBalance(entry, true), roundingBasis)}</TableCell>}
         </TableRow>
       ))}
       <TableRow className="border-t-2">
@@ -73,9 +66,6 @@ export function FinancialStatementsStep({
   comparativesRequired = true,
 }: Props) {
   const byType = (type: string) => entries.filter((entry) => entry.account_type === type);
-  const sum = (items: TBEntry[], balance: (entry: TBEntry) => number, absolute = false) =>
-    items.reduce((total, entry) => total + (absolute ? Math.abs(balance(entry)) : balance(entry)), 0);
-
   const incomeEntries = byType("income");
   const costOfSalesEntries = entries.filter((entry) => entry.account_type === "expense" && entry.account_code.startsWith("5"));
   const overheadEntries = entries.filter((entry) => entry.account_type === "expense" && !entry.account_code.startsWith("5"));
@@ -83,23 +73,12 @@ export function FinancialStatementsStep({
   const liabilityEntries = byType("liability");
   const equityEntries = byType("equity");
 
-  const totalIncome = sum(incomeEntries, currentBalance, true);
-  const comparativeIncome = sum(incomeEntries, comparativeBalance, true);
-  const totalCostOfSales = sum(costOfSalesEntries, currentBalance);
-  const comparativeCostOfSales = sum(costOfSalesEntries, comparativeBalance);
-  const totalOverheads = sum(overheadEntries, currentBalance);
-  const comparativeOverheads = sum(overheadEntries, comparativeBalance);
-  const grossProfit = totalIncome - totalCostOfSales;
-  const comparativeGrossProfit = comparativeIncome - comparativeCostOfSales;
-  const netProfit = grossProfit - totalOverheads;
-  const comparativeNetProfit = comparativeGrossProfit - comparativeOverheads;
-  const totalAssets = sum(assetEntries, currentBalance);
-  const comparativeAssets = sum(assetEntries, comparativeBalance);
-  const totalLiabilities = sum(liabilityEntries, currentBalance, true);
-  const comparativeLiabilities = sum(liabilityEntries, comparativeBalance, true);
-  const totalEquity = sum(equityEntries, currentBalance, true);
-  const comparativeEquity = sum(equityEntries, comparativeBalance, true);
-
+  let invalid = "";
+  try { validateTrialBalance(entries); } catch (error) { invalid = (error as Error).message; }
+  const current = statementTotals(entries);
+  const prior = statementTotals(entries, true);
+  const { income: totalIncome, costOfSales: totalCostOfSales, overheads: totalOverheads, grossProfit, profit: netProfit, assets: totalAssets, liabilities: totalLiabilities, equity: totalEquity } = current;
+  const { income: comparativeIncome, costOfSales: comparativeCostOfSales, overheads: comparativeOverheads, grossProfit: comparativeGrossProfit, profit: comparativeNetProfit, assets: comparativeAssets, liabilities: comparativeLiabilities, equity: comparativeEquity } = prior;
   const formatDate = (date: string) => date
     ? new Date(date).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })
     : "";
@@ -120,9 +99,11 @@ export function FinancialStatementsStep({
     </TableRow>
   );
 
+  if (invalid) return <Card><CardContent className="p-4 text-sm" role="alert">Draft statements unavailable: {invalid}</CardContent></Card>;
   return (
     <Tabs defaultValue="interactive" className="space-y-4">
       <TabsList><TabsTrigger value="interactive">Interactive view</TabsTrigger><TabsTrigger value="pdf">PDF preview</TabsTrigger></TabsList>
+      {(current.difference !== 0 || (comparativesRequired && prior.difference !== 0)) && <p role="alert" className="rounded-lg border p-3 text-sm">The current or comparative trial balance does not reconcile in whole pence. Do not rely on the draft statements until corrected.</p>}
       <TabsContent value="pdf">
         <AccountsPdfPreview entries={entries} entityType={entityType} standard={standard} periodStart={periodStart} periodEnd={periodEnd} clientName={clientName} roundingBasis={roundingBasis} comparativesRequired={comparativesRequired} />
         <p className="mt-2 text-center text-xs text-muted-foreground">Draft visual review only. A valid iXBRL package and provider acceptance remain separate gates.</p>
@@ -137,7 +118,7 @@ export function FinancialStatementsStep({
           </div>
 
           <Card>
-            <CardHeader className="pb-2"><CardTitle className="text-base">{isSoleTrader ? "Income & Expenditure" : "Profit & Loss Account"}</CardTitle><CardDescription>Generated from the adjusted trial balance with consistent presentation rounding.</CardDescription></CardHeader>
+            <CardHeader className="pb-2"><CardTitle className="text-base">{isSoleTrader ? "Income & Expenditure" : "Profit & Loss Account"}</CardTitle><CardDescription>Draft calculation from the adjusted trial balance. Credits and debits retain their accounting signs; classifications and statutory disclosures require review.</CardDescription></CardHeader>
             <CardContent className="overflow-x-auto">
               <Table className="min-w-[38rem]">
                 <TableHeader><TableRow><TableHead>Account</TableHead><TableHead className="w-32 text-right">{currentLabel}<br />{unitLabel}</TableHead>{comparativesRequired && <TableHead className="w-32 text-right">{previousLabel}<br />{unitLabel}</TableHead>}</TableRow></TableHeader>
@@ -145,7 +126,7 @@ export function FinancialStatementsStep({
                   <StatementSection title={isSoleTrader ? "Income" : "Turnover"} items={incomeEntries} total={totalIncome} comparativeTotal={comparativeIncome} totalLabel="Total turnover" roundingBasis={roundingBasis} showComparatives={comparativesRequired} />
                   {costOfSalesEntries.length > 0 && <StatementSection title="Cost of sales" items={costOfSalesEntries} total={totalCostOfSales} comparativeTotal={comparativeCostOfSales} totalLabel="Total cost of sales" roundingBasis={roundingBasis} showComparatives={comparativesRequired} />}
                   {valueRow("Gross profit", grossProfit, comparativeGrossProfit)}
-                  <StatementSection title={isSoleTrader ? "Allowable expenses" : "Administrative expenses"} items={overheadEntries} total={totalOverheads} comparativeTotal={comparativeOverheads} totalLabel="Total overheads" roundingBasis={roundingBasis} showComparatives={comparativesRequired} />
+                  <StatementSection title={isSoleTrader ? "Expenses (tax treatment not confirmed)" : "Administrative expenses"} items={overheadEntries} total={totalOverheads} comparativeTotal={comparativeOverheads} totalLabel="Total overheads" roundingBasis={roundingBasis} showComparatives={comparativesRequired} />
                   {valueRow(isSoleTrader ? "Net profit / (loss)" : "Net profit before tax", netProfit, comparativeNetProfit, true)}
                 </TableBody>
               </Table>
