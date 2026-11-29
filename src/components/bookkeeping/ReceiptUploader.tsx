@@ -15,6 +15,7 @@ import { toast } from "sonner";
 
 type ExtractionResult = {
   document_id: string;
+  provenance: { provider: "openai"; model: string; schema: string; advisory_only: boolean };
   extraction: {
     supplier_name: string;
     receipt_date?: string;
@@ -84,7 +85,7 @@ export function ReceiptUploader({ clientId, tenantId }: Props) {
       const data = await response.json().catch(() => ({}));
       if ([401, 403, 402, 429].includes(response.status) || response.status >= 500) throw new CapturePause("Extraction paused: check practice provider configuration, access, usage limits and saved evidence before retrying.");
       if (!response.ok) throw new Error(response.status === 409 ? "Duplicate receipt already uploaded." : "Receipt extraction unavailable; verify the review queue before retrying.");
-      if (!data.document_id || !data.extraction || data.provenance?.provider !== "openai") throw new CapturePause("The configured provider result could not be confirmed. Check the saved evidence before retrying.");
+      if (!data.document_id || !data.extraction || data.provenance?.provider !== "openai" || typeof data.provenance.model !== "string" || data.provenance.advisory_only !== true) throw new CapturePause("The configured provider result could not be confirmed. Check the saved evidence before retrying.");
       return data as ExtractionResult;
       }, () => latest.current.scope === scope && latest.current.allowed && latest.current.approved, outcome => {
         setBatch(previous => previous?.scope === scope ? { ...previous, outcomes: [...previous.outcomes, outcome] } : previous);
@@ -184,7 +185,7 @@ export function ReceiptUploader({ clientId, tenantId }: Props) {
                 <div className="col-span-2"><dt className="text-muted-foreground">Gross</dt><dd className="font-semibold">{money(result.extraction.total_pence, result.extraction.currency)}</dd></div>
               </dl>
               <p className="text-xs leading-5 text-muted-foreground">
-                No journal entry has been created. AI confidence is not assurance that the receipt, business purpose or VAT treatment is correct.
+                Source: {result.provenance.provider} · {result.provenance.model}. No journal entry has been created. AI confidence is not assurance that the receipt, business purpose or VAT treatment is correct.
               </p>
             </div>
           )}
