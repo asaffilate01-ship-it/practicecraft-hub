@@ -1,290 +1,63 @@
+import { useEffect, useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Badge } from "@/components/ui/badge";
-import { Separator } from "@/components/ui/separator";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import type { TBEntry } from "./TrialBalanceStep";
-
-const pence = (v: number) => (v / 100).toFixed(2);
-const strToPence = (s: string) => Math.round(parseFloat(s || "0") * 100);
-
-function netBalance(entry: TBEntry) {
-  return (entry.debit_pence + entry.adjustment_debit_pence) - (entry.credit_pence + entry.adjustment_credit_pence);
-}
+import { parsePence } from "@/lib/quickEntry";
+import { draftTaxBridge, estimateCorporationTax, taxEstimateFingerprint, validPence, CT_RULESET, CT_RATE_SOURCE, CT_RELIEF_SOURCE, type CtEstimateInputs } from "@/lib/taxWorkpaper";
 
 export type TaxCompData = {
-  // CT600 fields
-  disallowableExpenses: number;
-  capitalAllowances: number;
-  tradingLossesBf: number;
-  otherIncome: number;
-  charitableDonations: number;
-  // SA100/SA103 fields
-  otherEmploymentIncome: number;
-  propertyIncome: number;
-  savingsInterest: number;
-  dividendIncome: number;
-  capitalGains: number;
-  personalAllowance: number;
-  pensionContributions: number;
-  giftAid: number;
-  // Partnership
-  partnerSharePercent: number;
+  disallowableExpenses: number; capitalAllowances: number; tradingLossesBf: number; otherIncome: number; charitableDonations: number;
+  otherEmploymentIncome: number; propertyIncome: number; savingsInterest: number; dividendIncome: number; capitalGains: number;
+  personalAllowance: number; pensionContributions: number; giftAid: number; partnerSharePercent: number;
+  ctEstimate?: CtEstimateInputs & { fingerprint?: string };
+  reviewNote?: string;
 };
-
-type Props = {
-  entries: TBEntry[];
-  entityType: string;
-  compData: TaxCompData;
-  onChange: (data: TaxCompData) => void;
-};
-
+// Preserve legacy inputs without inferring their tax treatment.
 export const defaultTaxCompData: TaxCompData = {
-  disallowableExpenses: 0,
-  capitalAllowances: 0,
-  tradingLossesBf: 0,
-  otherIncome: 0,
-  charitableDonations: 0,
-  otherEmploymentIncome: 0,
-  propertyIncome: 0,
-  savingsInterest: 0,
-  dividendIncome: 0,
-  capitalGains: 0,
-  personalAllowance: 1257000, // £12,570
-  pensionContributions: 0,
-  giftAid: 0,
-  partnerSharePercent: 100,
+  disallowableExpenses:0,capitalAllowances:0,tradingLossesBf:0,otherIncome:0,charitableDonations:0,
+  otherEmploymentIncome:0,propertyIncome:0,savingsInterest:0,dividendIncome:0,capitalGains:0,
+  personalAllowance:0,pensionContributions:0,giftAid:0,partnerSharePercent:100,
 };
-
-export function TaxComputationStep({ entries, entityType, compData, onChange }: Props) {
-  const isLtd = entityType === "ltd" || entityType === "llp";
-  const isSole = entityType === "sole_trader";
-  const isPartnership = entityType === "partnership" || entityType === "llp";
-
-  const incomeEntries = entries.filter(e => e.account_type === "income");
-  const totalIncome = incomeEntries.reduce((a, e) => a + Math.abs(netBalance(e)), 0);
-  const expenseEntries = entries.filter(e => e.account_type === "expense");
-  const totalExpenses = expenseEntries.reduce((a, e) => a + netBalance(e), 0);
-  const accountingProfit = totalIncome - totalExpenses;
-
-  const update = (field: keyof TaxCompData, val: string) => {
-    onChange({ ...compData, [field]: strToPence(val) });
-  };
-
-  const Field = ({ label, field, hint }: { label: string; field: keyof TaxCompData; hint?: string }) => (
-    <div className="space-y-1">
-      <Label className="text-xs">{label}</Label>
-      <Input type="number" step="0.01" className="h-8 text-sm text-right"
-        value={pence(compData[field])}
-        onChange={(e) => update(field, e.target.value)} />
-      {hint && <p className="text-[10px] text-muted-foreground">{hint}</p>}
-    </div>
-  );
-
-  // CT600 computation
-  const taxableProfit_ct = Math.max(0,
-    accountingProfit
-    + compData.disallowableExpenses
-    - compData.capitalAllowances
-    - compData.tradingLossesBf
-    + compData.otherIncome
-    - compData.charitableDonations
-  );
-  const ctRate = taxableProfit_ct <= 5000000 ? 0.19 : taxableProfit_ct <= 25000000 ? 0.25 : 0.25;
-  const ctLiability = Math.round(taxableProfit_ct * ctRate);
-
-  // SA100 computation
-  const tradingProfit = Math.max(0, accountingProfit + compData.disallowableExpenses - compData.capitalAllowances);
-  const partnerShare = isPartnership ? Math.round(tradingProfit * compData.partnerSharePercent / 100) : tradingProfit;
-  const totalSaIncome = partnerShare + compData.otherEmploymentIncome + compData.propertyIncome + compData.savingsInterest + compData.dividendIncome;
-  const taxableIncome_sa = Math.max(0, totalSaIncome - compData.personalAllowance - compData.pensionContributions - compData.giftAid);
-
-  // Simple tax calc (2024/25 rates)
-  const calcIncomeTax = (taxable: number) => {
-    if (taxable <= 0) return 0;
-    const basic = Math.min(taxable, 3728600); // £37,286
-    const higher = Math.min(Math.max(taxable - 3728600, 0), 8727100); // up to £125,140
-    const additional = Math.max(taxable - 12455700, 0);
-    return Math.round(basic * 0.20 + higher * 0.40 + additional * 0.45);
-  };
-
-  const class4 = isSole || isPartnership ? Math.round(Math.max(0, partnerShare - 1257000) * 0.06) : 0;
-  const class2 = isSole || isPartnership ? (partnerShare > 1257000 ? 17940 : 0) : 0; // £179.40/yr
-  const incomeTax = calcIncomeTax(taxableIncome_sa);
-  const totalSaTax = incomeTax + class4 + class2;
-
-  if (isLtd) {
-    return (
-      <div className="space-y-4">
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-base">CT600 — Corporation Tax Computation</CardTitle>
-            <CardDescription className="text-xs">Adjustments to accounting profit to arrive at taxable profits</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <Table>
-              <TableBody>
-                <TableRow className="bg-muted/50">
-                  <TableCell className="font-semibold">Accounting Profit per P&L</TableCell>
-                  <TableCell className="text-right font-mono font-semibold">{pence(accountingProfit)}</TableCell>
-                </TableRow>
-              </TableBody>
-            </Table>
-
-            <div className="grid grid-cols-2 gap-4">
-              <Field label="Add: Disallowable Expenses" field="disallowableExpenses" hint="Entertainment, depreciation, fines" />
-              <Field label="Less: Capital Allowances" field="capitalAllowances" hint="AIA, WDA, FYA" />
-              <Field label="Less: Trading Losses b/f" field="tradingLossesBf" hint="Losses from prior periods" />
-              <Field label="Add: Other Income" field="otherIncome" hint="Interest, property income" />
-              <Field label="Less: Charitable Donations" field="charitableDonations" hint="Qualifying donations" />
-            </div>
-
-            <Separator />
-
-            <Table>
-              <TableBody>
-                <TableRow>
-                  <TableCell className="font-semibold">Taxable Profit</TableCell>
-                  <TableCell className="text-right font-mono font-bold text-base">{pence(taxableProfit_ct)}</TableCell>
-                </TableRow>
-                <TableRow>
-                  <TableCell className="text-sm text-muted-foreground">Corporation Tax Rate</TableCell>
-                  <TableCell className="text-right text-sm">{(ctRate * 100).toFixed(0)}%</TableCell>
-                </TableRow>
-                <TableRow className="bg-primary/10">
-                  <TableCell className="font-bold text-base">Corporation Tax Payable</TableCell>
-                  <TableCell className="text-right font-mono font-bold text-base">£{pence(ctLiability)}</TableCell>
-                </TableRow>
-              </TableBody>
-            </Table>
-          </CardContent>
-        </Card>
-      </div>
-    );
-  }
-
-  // SA100 / SA103 computation
-  return (
-    <div className="space-y-4">
-      <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="text-base">
-            {isPartnership ? "SA800 / SA100 — Partnership & Self Assessment Computation" : "SA100 / SA103 — Self Assessment Tax Computation"}
-          </CardTitle>
-          <CardDescription className="text-xs">
-            {isPartnership ? "Partnership trading profit allocation and individual tax" : "Self-employment profit and personal tax calculation"}
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          {/* Trading profit */}
-          <div className="border rounded-lg p-4 space-y-3">
-            <h3 className="text-sm font-semibold">SA103 — Self-Employment (Trading Profit)</h3>
-            <Table>
-              <TableBody>
-                <TableRow className="bg-muted/50">
-                  <TableCell className="font-semibold">Turnover</TableCell>
-                  <TableCell className="text-right font-mono">{pence(totalIncome)}</TableCell>
-                </TableRow>
-                <TableRow>
-                  <TableCell>Less: Allowable Expenses</TableCell>
-                  <TableCell className="text-right font-mono">{pence(totalExpenses)}</TableCell>
-                </TableRow>
-                <TableRow>
-                  <TableCell className="font-semibold">Net Profit</TableCell>
-                  <TableCell className="text-right font-mono font-semibold">{pence(accountingProfit)}</TableCell>
-                </TableRow>
-              </TableBody>
-            </Table>
-
-            <div className="grid grid-cols-2 gap-4">
-              <Field label="Add: Disallowable Expenses" field="disallowableExpenses" hint="Private use, entertainment" />
-              <Field label="Less: Capital Allowances" field="capitalAllowances" hint="AIA, vehicles, equipment" />
-            </div>
-
-            <Table>
-              <TableBody>
-                <TableRow className="bg-primary/5">
-                  <TableCell className="font-bold">Adjusted Trading Profit</TableCell>
-                  <TableCell className="text-right font-mono font-bold">{pence(tradingProfit)}</TableCell>
-                </TableRow>
-              </TableBody>
-            </Table>
-
-            {isPartnership && (
-              <div className="border rounded p-3 bg-muted/30">
-                <Field label="Partner Share %" field="partnerSharePercent" hint="Your share of partnership profits" />
-                <p className="text-xs text-muted-foreground mt-1">Your share: £{pence(partnerShare)}</p>
-              </div>
-            )}
-          </div>
-
-          {/* Other income */}
-          <div className="border rounded-lg p-4 space-y-3">
-            <h3 className="text-sm font-semibold">SA100 — Other Income</h3>
-            <div className="grid grid-cols-2 gap-4">
-              <Field label="Employment Income" field="otherEmploymentIncome" hint="PAYE employment income" />
-              <Field label="Property Income" field="propertyIncome" hint="Rental income (SA105)" />
-              <Field label="Savings Interest" field="savingsInterest" hint="Bank interest received" />
-              <Field label="Dividend Income" field="dividendIncome" hint="UK dividends" />
-              <Field label="Capital Gains" field="capitalGains" hint="Gains on disposals (SA108)" />
-            </div>
-          </div>
-
-          {/* Reliefs */}
-          <div className="border rounded-lg p-4 space-y-3">
-            <h3 className="text-sm font-semibold">Reliefs & Allowances</h3>
-            <div className="grid grid-cols-3 gap-4">
-              <Field label="Personal Allowance" field="personalAllowance" hint="£12,570 (2024/25)" />
-              <Field label="Pension Contributions" field="pensionContributions" hint="Qualifying pension payments" />
-              <Field label="Gift Aid" field="giftAid" hint="Charitable donations" />
-            </div>
-          </div>
-
-          <Separator />
-
-          {/* Tax summary */}
-          <Table>
-            <TableBody>
-              <TableRow className="bg-muted/50">
-                <TableCell className="font-semibold">Total Income</TableCell>
-                <TableCell className="text-right font-mono">{pence(totalSaIncome)}</TableCell>
-              </TableRow>
-              <TableRow>
-                <TableCell>Less: Allowances & Reliefs</TableCell>
-                <TableCell className="text-right font-mono">{pence(compData.personalAllowance + compData.pensionContributions + compData.giftAid)}</TableCell>
-              </TableRow>
-              <TableRow>
-                <TableCell className="font-semibold">Taxable Income</TableCell>
-                <TableCell className="text-right font-mono font-semibold">{pence(taxableIncome_sa)}</TableCell>
-              </TableRow>
-              <TableRow>
-                <TableCell>Income Tax</TableCell>
-                <TableCell className="text-right font-mono">{pence(incomeTax)}</TableCell>
-              </TableRow>
-              {(isSole || isPartnership) && <>
-                <TableRow>
-                  <TableCell>Class 4 NIC</TableCell>
-                  <TableCell className="text-right font-mono">{pence(class4)}</TableCell>
-                </TableRow>
-                <TableRow>
-                  <TableCell>Class 2 NIC</TableCell>
-                  <TableCell className="text-right font-mono">{pence(class2)}</TableCell>
-                </TableRow>
-              </>}
-              <TableRow className="bg-primary/10 border-t-2">
-                <TableCell className="font-bold text-base">Total Tax Payable</TableCell>
-                <TableCell className="text-right font-mono font-bold text-base">£{pence(totalSaTax)}</TableCell>
-              </TableRow>
-            </TableBody>
-          </Table>
-
-          <div className="flex gap-2">
-            <Badge variant="outline" className="text-xs">Payment on Account 1: £{pence(Math.round(totalSaTax / 2))}</Badge>
-            <Badge variant="outline" className="text-xs">Payment on Account 2: £{pence(Math.round(totalSaTax / 2))}</Badge>
-          </div>
-        </CardContent>
-      </Card>
-    </div>
-  );
+export const taxMoney = (pence: number | null | undefined) => typeof pence==="number" && Number.isSafeInteger(pence) ? new Intl.NumberFormat("en-GB",{style:"currency",currency:"GBP"}).format(pence/100) : "—";
+type Props = {entries:TBEntry[];entityType:string;compData:TaxCompData;onChange:(data:TaxCompData)=>void;periodStart?:string;periodEnd?:string;readOnly?:boolean};
+function AmountField({label,value,onChange,disabled=false}: {label:string;value:number|undefined;onChange:(value:number|undefined)=>void;disabled?:boolean}) {
+  const [text,setText]=useState(validPence(value)?(value/100).toFixed(2):"");
+  useEffect(()=>{ if(validPence(value))setText(current=>{try{return parsePence(current)===value?current:(value/100).toFixed(2)}catch{return (value/100).toFixed(2)}}); },[value]);
+  return <label className="space-y-1"><span className="text-sm font-medium">{label}</span><Input inputMode="decimal" value={text} disabled={disabled} aria-invalid={!!text&&!validPence(value)} onChange={e=>{setText(e.target.value);try{onChange(parsePence(e.target.value));}catch{onChange(undefined);}}}/></label>;
+}
+export function TaxComputationStep({entries,entityType,compData,onChange,periodStart="",periodEnd="",readOnly=false}:Props) {
+  const company=entityType==="ltd";
+  let bridge:ReturnType<typeof draftTaxBridge>|undefined;let bridgeError="";
+  try{bridge=draftTaxBridge(entries,compData,company);}catch(e){bridgeError=e instanceof Error?e.message:"Tax bridge unavailable";}
+  const estimateInput=compData.ctEstimate??{};
+  const fingerprint=taxEstimateFingerprint(entries,periodStart,periodEnd,compData);
+  let estimate:ReturnType<typeof estimateCorporationTax>|undefined;let estimateError="";
+  if(company&&bridge&&estimateInput.fingerprint===fingerprint){try{estimate=estimateCorporationTax(periodStart,periodEnd,estimateInput);}catch(e){estimateError=e instanceof Error?e.message:"Estimate unavailable";}}
+  type AmountKey = "disallowableExpenses"|"capitalAllowances"|"tradingLossesBf"|"otherIncome"|"charitableDonations"|"otherEmploymentIncome"|"propertyIncome"|"savingsInterest"|"dividendIncome"|"capitalGains"|"personalAllowance"|"pensionContributions"|"giftAid";
+  const field=(key:AmountKey,label:string)=><AmountField key={key} label={label} value={compData[key]} disabled={readOnly} onChange={v=>onChange({...compData,[key]:v??-1,ctEstimate:{...estimateInput,scopeConfirmed:false,fingerprint:undefined}})}/>;
+  const patchEstimate=(patch:Partial<CtEstimateInputs>)=>onChange({...compData,ctEstimate:{...estimateInput,...patch,scopeConfirmed:false,fingerprint:undefined}});
+  const confirm=()=>onChange({...compData,ctEstimate:{...estimateInput,scopeConfirmed:true,fingerprint}});
+  return <div className="space-y-4">
+    <Card className="workspace-panel"><CardHeader><CardTitle className="text-base">{company?"Corporation Tax":"Business tax"} preparation workpaper</CardTitle><CardDescription>Draft bridge from the signed adjusted trial balance. The bridge is not statutory taxable profit or a filed return.</CardDescription></CardHeader><CardContent className="space-y-4">
+      {bridgeError&&<p role="alert" className="text-sm text-destructive">{bridgeError}</p>}
+      <div className="grid gap-3 sm:grid-cols-3">{[["Recorded income",bridge?.income],["Accounting expenses",bridge?.expenses],["Accounting profit / (loss)",bridge?.accountingProfit]].map(([label,value])=><div key={String(label)} className="rounded-lg border p-3"><p className="text-xs text-muted-foreground">{label}</p><p className="font-semibold tabular-nums">{taxMoney(value as number|undefined)}</p></div>)}</div>
+      <div className="grid gap-3 sm:grid-cols-2">{field("disallowableExpenses","Add back: reviewed disallowable expenses (£)")}{field("capitalAllowances","Deduct: reviewed capital allowances (£)")}{company&&<>{field("otherIncome","Additional income not already in accounts (£)")}{field("tradingLossesBf","Reviewed loss deductions (£)")}{field("charitableDonations","Reviewed qualifying donation deductions (£)")}</>}</div>
+      <p className="text-sm">Draft adjusted result (losses retained): <strong>{taxMoney(bridge?.bridge)}</strong></p>
+      <p className="text-xs text-muted-foreground">Confirm depreciation add-backs, relief eligibility, losses, capital allowances and double-counting separately. Negative results remain visible; no automatic relief claim is made.</p>
+    </CardContent></Card>
+    {company?<Card className="workspace-panel"><CardHeader><CardTitle className="text-base">Restricted Corporation Tax estimate</CardTitle><CardDescription>For eligible ordinary UK-resident, non-ring-fence companies with no associated companies, a full 12-month calendar-month accounting period, and no specialist tax regimes or additional charges. Unsupported cases require an external reviewed computation.</CardDescription></CardHeader><CardContent className="space-y-4">
+      <div className="grid gap-3 sm:grid-cols-2"><AmountField label="Accountant-confirmed taxable total profits (£)" value={estimateInput.confirmedTaxablePence} disabled={readOnly} onChange={confirmedTaxablePence=>patchEstimate({confirmedTaxablePence})}/><AmountField label="Accountant-confirmed augmented profits (£)" value={estimateInput.augmentedPence} disabled={readOnly} onChange={augmentedPence=>patchEstimate({augmentedPence})}/></div>
+      <label className="space-y-1"><span className="text-sm font-medium">Evidence and eligibility confirmation</span><Textarea value={estimateInput.evidence??""} disabled={readOnly} onChange={e=>patchEstimate({evidence:e.target.value})} placeholder="Reference the reviewed taxable and augmented profits, confirm no associated companies, eligibility for the standard rates/relief, and absence of specialist regimes or extra charges."/></label>
+      <label className="flex items-start gap-2 text-sm"><Checkbox checked={estimateInput.scopeConfirmed===true&&estimateInput.fingerprint===fingerprint} disabled={readOnly||!bridge||!validPence(estimateInput.confirmedTaxablePence)||!validPence(estimateInput.augmentedPence)||!estimateInput.evidence?.trim()} onCheckedChange={checked=>checked===true?confirm():patchEstimate({})}/>I confirm these are independently checked inputs and the company meets the restricted calculation scope.</label>
+      {estimateError&&<p role="alert" className="text-sm text-destructive">{estimateError}</p>}
+      {estimateInput.scopeConfirmed&&estimateInput.fingerprint!==fingerprint&&<p role="alert" className="text-sm text-destructive">Source amounts changed; reconfirm the estimate inputs.</p>}
+      <div className="grid gap-3 sm:grid-cols-2"><div className="rounded-lg border p-3"><p className="text-xs text-muted-foreground">Estimated CT before other charges or payments</p><p className="text-xl font-semibold">{taxMoney(estimate?.liabilityPence)}</p></div><div className="rounded-lg border p-3"><p className="text-xs text-muted-foreground">Estimated marginal relief</p><p className="text-xl font-semibold">{taxMoney(estimate?.reliefPence)}</p></div></div>
+      <p className="text-xs text-muted-foreground">{CT_RULESET}. Draft only, rounded to the nearest penny. <a className="underline" href={CT_RATE_SOURCE} target="_blank" rel="noreferrer">HMRC rates</a> · <a className="underline" href={CT_RELIEF_SOURCE} target="_blank" rel="noreferrer">Marginal relief formula</a>.</p>
+    </CardContent></Card>:<Card><CardHeader><CardTitle className="text-base">{entityType==="partnership"?"Partnership":"Self Assessment"} evidence inputs</CardTitle><CardDescription>Collect source amounts; the system does not calculate personal tax, partner allocations, National Insurance, relief eligibility or payments on account from this simplified workpaper.</CardDescription></CardHeader><CardContent className="space-y-3"><div className="grid gap-3 sm:grid-cols-2">{field("otherEmploymentIncome","Employment income (£)")}{field("propertyIncome","Property income (£)")}{field("savingsInterest","Savings income (£)")}{field("dividendIncome","Dividends (£)")}{field("capitalGains","Capital gains (£)")}{field("personalAllowance","Reviewed personal allowance (£)")}{field("pensionContributions","Pension contributions (£)")}{field("giftAid","Gift Aid (£)")}</div><p className="text-sm text-muted-foreground">Tax liability: unavailable pending a reviewed, year-specific tax calculation.</p></CardContent></Card>}
+    <Card><CardHeader><CardTitle className="text-base">Tax preparer's working notes</CardTitle><CardDescription>Record evidence references, uncertainties, outstanding questions and the separate reviewed computation. Notes do not constitute HMRC approval.</CardDescription></CardHeader><CardContent><Textarea value={compData.reviewNote??""} disabled={readOnly} onChange={e=>onChange({...compData,reviewNote:e.target.value})}/></CardContent></Card>
+  </div>;
 }
