@@ -1,84 +1,43 @@
 import { useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
-import { Plus, Trash2 } from "lucide-react";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Textarea } from "@/components/ui/textarea";
+import { Plus, Trash2, ChevronDown, Calculator } from "lucide-react";
+import { assetSchedule, applyDepreciationDraft } from "@/lib/assetDepreciation";
+import { parsePence } from "@/lib/quickEntry";
+import type { TBEntry } from "./TrialBalanceStep";
+import { toast } from "sonner";
 
 export type FixedAsset = {
   id: string;
   description: string;
   category: string;
   acquisitionDate: string;
+  availableForUseDate?: string;
+  policyNote?: string;
   costPence: number;
   residualPence: number;
   usefulLifeYears: number;
-  depreciationMethod: "straight_line" | "reducing_balance" | "aia";
-  rbRate: number; // % for reducing balance
+  depreciationMethod: "straight_line" | "reducing_balance" | "aia" | "none";
+  rbRate: number;
   bfDepreciationPence: number;
   disposalPence: number;
   disposalDate: string;
 };
-
-export type FixedAssetScheduleData = {
-  assets: FixedAsset[];
-  aiaLimitPence: number;
-  wdaRate: number; // writing down allowance % for capital allowances
-};
-
-export const defaultFixedAssetScheduleData: FixedAssetScheduleData = {
-  assets: [],
-  aiaLimitPence: 100000000, // £1,000,000
-  wdaRate: 18,
-};
-
-const CATEGORIES = [
-  { value: "plant_machinery", label: "Plant & Machinery" },
-  { value: "fixtures_fittings", label: "Fixtures & Fittings" },
-  { value: "office_equipment", label: "Office Equipment" },
-  { value: "computer_equipment", label: "Computer Equipment" },
-  { value: "motor_vehicles", label: "Motor Vehicles" },
-  { value: "leasehold_improvements", label: "Leasehold Improvements" },
-  { value: "land_buildings", label: "Land & Buildings" },
+export type FixedAssetScheduleData = { assets: FixedAsset[]; aiaLimitPence: number; wdaRate: number };
+// Retain legacy saved fields; do not infer tax allowances from book carrying amounts.
+export const defaultFixedAssetScheduleData: FixedAssetScheduleData = { assets: [], aiaLimitPence: 0, wdaRate: 0 };
+const categories = [
+  ["plant_machinery", "Plant & machinery"], ["fixtures_fittings", "Fixtures & fittings"], ["office_equipment", "Office equipment"],
+  ["computer_equipment", "Computer equipment"], ["motor_vehicles", "Motor vehicles"], ["leasehold_improvements", "Leasehold improvements"],
+  ["land_buildings", "Land & buildings"],
 ];
-
-const DEP_METHODS = [
-  { value: "straight_line", label: "Straight Line" },
-  { value: "reducing_balance", label: "Reducing Balance" },
-  { value: "aia", label: "AIA (100%)" },
-];
-
-const penceToStr = (v: number) => (v / 100).toFixed(2);
-const strToPence = (s: string) => Math.round(parseFloat(s || "0") * 100);
-
-function calcDepreciation(asset: FixedAsset, monthsInPeriod: number): number {
-  const nbv = asset.costPence - asset.bfDepreciationPence;
-  if (nbv <= 0 || asset.disposalPence > 0) return 0;
-
-  const depreciableAmount = asset.costPence - asset.residualPence;
-
-  switch (asset.depreciationMethod) {
-    case "straight_line": {
-      if (asset.usefulLifeYears <= 0) return 0;
-      const annual = depreciableAmount / asset.usefulLifeYears;
-      const prorated = Math.round(annual * (monthsInPeriod / 12));
-      return Math.min(prorated, nbv - asset.residualPence);
-    }
-    case "reducing_balance": {
-      const rate = asset.rbRate / 100;
-      const annual = Math.round(nbv * rate);
-      const prorated = Math.round(annual * (monthsInPeriod / 12));
-      return Math.min(prorated, nbv - asset.residualPence);
-    }
-    case "aia":
-      return Math.max(0, nbv);
-    default:
-      return 0;
-  }
-}
+const fmt = (v: number | null | undefined) => v == null || !Number.isSafeInteger(v) ? "—" : new Intl.NumberFormat("en-GB", { style: "currency", currency: "GBP" }).format(v / 100);
 
 type Props = {
   data: FixedAssetScheduleData;
@@ -86,290 +45,69 @@ type Props = {
   periodStart: string;
   periodEnd: string;
   entityType: string;
+  entries?: TBEntry[];
+  onAdjustments?: (entries: TBEntry[]) => void;
+  readOnly?: boolean;
 };
 
-export function FixedAssetScheduleStep({ data, onChange, periodStart, periodEnd, entityType }: Props) {
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+function MoneyField({label, value, onChange, disabled}: {label: string; value:number; onChange:(v:number)=>void; disabled:boolean}) {
+  const [text, setText] = useState(Number.isSafeInteger(value) ? (value / 100).toFixed(2) : "");
+  return <label className="space-y-1"><span className="text-xs font-medium">{label}</span><Input inputMode="decimal" disabled={disabled} value={text} onChange={e => {const next = e.target.value; setText(next); try {onChange(parsePence(next));} catch {onChange(-1);} }} aria-invalid={!Number.isSafeInteger(value) || value < 0}/></label>;
+}
 
-  const monthsInPeriod = (() => {
-    const start = new Date(periodStart);
-    const end = new Date(periodEnd);
-    return (end.getFullYear() - start.getFullYear()) * 12 + (end.getMonth() - start.getMonth()) + 1;
-  })();
-
-  const addAsset = () => {
-    const newAsset: FixedAsset = {
-      id: crypto.randomUUID(),
-      description: "",
-      category: "plant_machinery",
-      acquisitionDate: "",
-      costPence: 0,
-      residualPence: 0,
-      usefulLifeYears: 5,
-      depreciationMethod: "straight_line",
-      rbRate: 25,
-      bfDepreciationPence: 0,
-      disposalPence: 0,
-      disposalDate: "",
-    };
-    onChange({ ...data, assets: [...data.assets, newAsset] });
+export function FixedAssetScheduleStep({ data, onChange, periodStart, periodEnd, entries = [], onAdjustments, readOnly = false }: Props) {
+  const [expandedId,setExpandedId] = useState<string | null>(null);
+  const [expense,setExpense] = useState("");
+  const [contra,setContra] = useState("");
+  const [confirmed,setConfirmed] = useState(false);
+  const schedule = assetSchedule(data.assets,periodStart,periodEnd);
+  const totals = schedule.totals;
+  const update = (id:string, patch:Partial<FixedAsset>) => {
+    if (readOnly) return;
+    setConfirmed(false);
+    onChange({...data, assets:data.assets.map(a=>a.id===id ? {...a,...patch}:a)});
   };
-
-  const removeAsset = (id: string) => {
-    onChange({ ...data, assets: data.assets.filter(a => a.id !== id) });
+  const add = () => {
+    if (readOnly) return;
+    const id=crypto.randomUUID();
+    onChange({...data,assets:[...data.assets,{id,description:"",category:"plant_machinery",acquisitionDate:"",availableForUseDate:"",policyNote:"",costPence:0,residualPence:0,usefulLifeYears:5,depreciationMethod:"straight_line",rbRate:25,bfDepreciationPence:0,disposalPence:0,disposalDate:""}]});
+    setExpandedId(id);setConfirmed(false);
   };
-
-  const updateAsset = (id: string, field: keyof FixedAsset, value: any) => {
-    onChange({
-      ...data,
-      assets: data.assets.map(a => a.id === id ? { ...a, [field]: value } : a),
-    });
-  };
-
-  // Group by category
-  const grouped = CATEGORIES.map(cat => ({
-    ...cat,
-    assets: data.assets.filter(a => a.category === cat.value),
-  })).filter(g => g.assets.length > 0);
-
-  // Totals
-  const totalCost = data.assets.reduce((s, a) => s + a.costPence, 0);
-  const totalBfDep = data.assets.reduce((s, a) => s + a.bfDepreciationPence, 0);
-  const totalCharge = data.assets.reduce((s, a) => s + calcDepreciation(a, monthsInPeriod), 0);
-  const totalDisposals = data.assets.reduce((s, a) => s + a.disposalPence, 0);
-  const totalCfDep = totalBfDep + totalCharge;
-  const totalNBV = totalCost - totalCfDep - totalDisposals;
-
-  // Capital Allowances summary
-  const aiaAssets = data.assets.filter(a => a.depreciationMethod === "aia");
-  const totalAIA = Math.min(
-    aiaAssets.reduce((s, a) => s + calcDepreciation(a, monthsInPeriod), 0),
-    data.aiaLimitPence
-  );
-  const poolAssets = data.assets.filter(a => a.depreciationMethod !== "aia");
-  const poolValue = poolAssets.reduce((s, a) => s + (a.costPence - a.bfDepreciationPence), 0);
-  const wda = Math.round(poolValue * data.wdaRate / 100);
-  const totalCapitalAllowances = totalAIA + wda;
-
-  return (
-    <div className="space-y-4">
-      {/* Depreciation Configuration */}
-      <Card>
-        <CardHeader className="pb-2">
-          <div className="flex items-center justify-between">
-            <div>
-              <CardTitle className="text-base">Fixed Asset Schedule</CardTitle>
-              <CardDescription className="text-xs">
-                Register assets, set depreciation method & rates. Period: {monthsInPeriod} months.
-              </CardDescription>
-            </div>
-            <Button size="sm" className="gap-1" onClick={addAsset}>
-              <Plus className="w-3.5 h-3.5" /> Add Asset
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent>
-          {data.assets.length === 0 ? (
-            <p className="text-center text-sm text-muted-foreground py-8">No fixed assets. Click "Add Asset" to register an asset.</p>
-          ) : (
-            <div className="border rounded-lg overflow-auto max-h-[500px]">
-              <Table>
-                <TableHeader className="sticky top-0 bg-muted z-10">
-                  <TableRow>
-                    <TableHead className="min-w-[180px]">Description</TableHead>
-                    <TableHead className="w-32">Category</TableHead>
-                    <TableHead className="w-24">Method</TableHead>
-                    <TableHead className="w-20 text-right">Cost £</TableHead>
-                    <TableHead className="w-20 text-right">B/f Dep £</TableHead>
-                    <TableHead className="w-20 text-right">Charge £</TableHead>
-                    <TableHead className="w-20 text-right">NBV £</TableHead>
-                    <TableHead className="w-8" />
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {data.assets.map((asset) => {
-                    const charge = calcDepreciation(asset, monthsInPeriod);
-                    const nbv = asset.costPence - asset.bfDepreciationPence - charge - asset.disposalPence;
-                    const isExpanded = expandedId === asset.id;
-
-                    return (
-                      <>
-                        <TableRow key={asset.id} className="cursor-pointer hover:bg-muted/50" onClick={() => setExpandedId(isExpanded ? null : asset.id)}>
-                          <TableCell className="p-1">
-                            <Input className="h-8 text-xs" value={asset.description}
-                              onClick={(e) => e.stopPropagation()}
-                              onChange={(e) => updateAsset(asset.id, "description", e.target.value)}
-                              placeholder="Asset description" />
-                          </TableCell>
-                          <TableCell className="p-1">
-                            <Select value={asset.category} onValueChange={(v) => updateAsset(asset.id, "category", v)}>
-                              <SelectTrigger className="h-8 text-xs" onClick={(e) => e.stopPropagation()}>
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                {CATEGORIES.map(c => <SelectItem key={c.value} value={c.value} className="text-xs">{c.label}</SelectItem>)}
-                              </SelectContent>
-                            </Select>
-                          </TableCell>
-                          <TableCell className="p-1">
-                            <Select value={asset.depreciationMethod} onValueChange={(v: any) => updateAsset(asset.id, "depreciationMethod", v)}>
-                              <SelectTrigger className="h-8 text-xs" onClick={(e) => e.stopPropagation()}>
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                {DEP_METHODS.map(m => <SelectItem key={m.value} value={m.value} className="text-xs">{m.label}</SelectItem>)}
-                              </SelectContent>
-                            </Select>
-                          </TableCell>
-                          <TableCell className="text-right text-xs font-mono">{penceToStr(asset.costPence)}</TableCell>
-                          <TableCell className="text-right text-xs font-mono">{penceToStr(asset.bfDepreciationPence)}</TableCell>
-                          <TableCell className="text-right text-xs font-mono">{penceToStr(charge)}</TableCell>
-                          <TableCell className="text-right text-xs font-mono font-medium">{penceToStr(nbv)}</TableCell>
-                          <TableCell className="p-1">
-                            <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={(e) => { e.stopPropagation(); removeAsset(asset.id); }}>
-                              <Trash2 className="w-3.5 h-3.5 text-destructive" />
-                            </Button>
-                          </TableCell>
-                        </TableRow>
-                        {isExpanded && (
-                          <TableRow key={`${asset.id}-detail`}>
-                            <TableCell colSpan={8} className="bg-muted/30 p-4">
-                              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                                <div className="space-y-1">
-                                  <Label className="text-xs">Acquisition Date</Label>
-                                  <Input className="h-8 text-xs" type="date" value={asset.acquisitionDate}
-                                    onChange={(e) => updateAsset(asset.id, "acquisitionDate", e.target.value)} />
-                                </div>
-                                <div className="space-y-1">
-                                  <Label className="text-xs">Cost (£)</Label>
-                                  <Input className="h-8 text-xs text-right" type="number" step="0.01"
-                                    value={penceToStr(asset.costPence)}
-                                    onChange={(e) => updateAsset(asset.id, "costPence", strToPence(e.target.value))} />
-                                </div>
-                                <div className="space-y-1">
-                                  <Label className="text-xs">Residual Value (£)</Label>
-                                  <Input className="h-8 text-xs text-right" type="number" step="0.01"
-                                    value={penceToStr(asset.residualPence)}
-                                    onChange={(e) => updateAsset(asset.id, "residualPence", strToPence(e.target.value))} />
-                                </div>
-                                <div className="space-y-1">
-                                  <Label className="text-xs">Useful Life (Years)</Label>
-                                  <Input className="h-8 text-xs text-right" type="number"
-                                    value={asset.usefulLifeYears}
-                                    onChange={(e) => updateAsset(asset.id, "usefulLifeYears", parseInt(e.target.value) || 0)} />
-                                </div>
-                                {asset.depreciationMethod === "reducing_balance" && (
-                                  <div className="space-y-1">
-                                    <Label className="text-xs">RB Rate (%)</Label>
-                                    <Input className="h-8 text-xs text-right" type="number" step="0.5"
-                                      value={asset.rbRate}
-                                      onChange={(e) => updateAsset(asset.id, "rbRate", parseFloat(e.target.value) || 0)} />
-                                  </div>
-                                )}
-                                <div className="space-y-1">
-                                  <Label className="text-xs">B/f Depreciation (£)</Label>
-                                  <Input className="h-8 text-xs text-right" type="number" step="0.01"
-                                    value={penceToStr(asset.bfDepreciationPence)}
-                                    onChange={(e) => updateAsset(asset.id, "bfDepreciationPence", strToPence(e.target.value))} />
-                                </div>
-                                <div className="space-y-1">
-                                  <Label className="text-xs">Disposal Proceeds (£)</Label>
-                                  <Input className="h-8 text-xs text-right" type="number" step="0.01"
-                                    value={penceToStr(asset.disposalPence)}
-                                    onChange={(e) => updateAsset(asset.id, "disposalPence", strToPence(e.target.value))} />
-                                </div>
-                                <div className="space-y-1">
-                                  <Label className="text-xs">Disposal Date</Label>
-                                  <Input className="h-8 text-xs" type="date" value={asset.disposalDate}
-                                    onChange={(e) => updateAsset(asset.id, "disposalDate", e.target.value)} />
-                                </div>
-                              </div>
-                            </TableCell>
-                          </TableRow>
-                        )}
-                      </>
-                    );
-                  })}
-
-                  {/* Category subtotals */}
-                  {grouped.map(g => {
-                    const catCost = g.assets.reduce((s, a) => s + a.costPence, 0);
-                    const catBfDep = g.assets.reduce((s, a) => s + a.bfDepreciationPence, 0);
-                    const catCharge = g.assets.reduce((s, a) => s + calcDepreciation(a, monthsInPeriod), 0);
-                    const catNBV = catCost - catBfDep - catCharge;
-                    return (
-                      <TableRow key={`cat-${g.value}`} className="bg-muted/40 text-xs font-medium">
-                        <TableCell colSpan={3}>{g.label}</TableCell>
-                        <TableCell className="text-right font-mono">{penceToStr(catCost)}</TableCell>
-                        <TableCell className="text-right font-mono">{penceToStr(catBfDep)}</TableCell>
-                        <TableCell className="text-right font-mono">{penceToStr(catCharge)}</TableCell>
-                        <TableCell className="text-right font-mono">{penceToStr(catNBV)}</TableCell>
-                        <TableCell />
-                      </TableRow>
-                    );
-                  })}
-
-                  {/* Grand totals */}
-                  <TableRow className="border-t-2 font-bold text-sm">
-                    <TableCell colSpan={3}>Total Fixed Assets</TableCell>
-                    <TableCell className="text-right font-mono">{penceToStr(totalCost)}</TableCell>
-                    <TableCell className="text-right font-mono">{penceToStr(totalBfDep)}</TableCell>
-                    <TableCell className="text-right font-mono">{penceToStr(totalCharge)}</TableCell>
-                    <TableCell className="text-right font-mono">{penceToStr(totalNBV)}</TableCell>
-                    <TableCell />
-                  </TableRow>
-                </TableBody>
-              </Table>
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      {/* Capital Allowances Summary */}
-      {(entityType === "ltd" || entityType === "sole_trader" || entityType === "llp") && (
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-base">Capital Allowances Summary</CardTitle>
-            <CardDescription className="text-xs">For tax computation — AIA, WDA, and total allowances</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <div className="grid grid-cols-2 gap-4 mb-4">
-              <div className="space-y-1">
-                <Label className="text-xs">AIA Limit (£)</Label>
-                <Input className="h-8 text-xs text-right" type="number" step="0.01"
-                  value={penceToStr(data.aiaLimitPence)}
-                  onChange={(e) => onChange({ ...data, aiaLimitPence: strToPence(e.target.value) })} />
-              </div>
-              <div className="space-y-1">
-                <Label className="text-xs">Main Pool WDA Rate (%)</Label>
-                <Input className="h-8 text-xs text-right" type="number" step="0.5"
-                  value={data.wdaRate}
-                  onChange={(e) => onChange({ ...data, wdaRate: parseFloat(e.target.value) || 0 })} />
-              </div>
-            </div>
-            <Table>
-              <TableBody>
-                <TableRow>
-                  <TableCell className="text-sm">AIA claimed ({aiaAssets.length} assets)</TableCell>
-                  <TableCell className="text-right font-mono text-sm">£{penceToStr(totalAIA)}</TableCell>
-                </TableRow>
-                <TableRow>
-                  <TableCell className="text-sm">Main pool WDA @ {data.wdaRate}%</TableCell>
-                  <TableCell className="text-right font-mono text-sm">£{penceToStr(wda)}</TableCell>
-                </TableRow>
-                <TableRow className="border-t-2 font-bold">
-                  <TableCell>Total Capital Allowances</TableCell>
-                  <TableCell className="text-right font-mono">£{penceToStr(totalCapitalAllowances)}</TableCell>
-                </TableRow>
-              </TableBody>
-            </Table>
-            <p className="text-xs text-muted-foreground mt-2">
-              <Badge variant="outline" className="text-[10px] mr-1">Tip</Badge>
-              This total feeds into the tax computation step as "Capital Allowances".
-            </p>
-          </CardContent>
-        </Card>
-      )}
-    </div>
-  );
+  return <div className="space-y-4">
+    <Card className="workspace-panel"><CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between"><div><CardTitle className="text-base">Fixed asset register</CardTitle><CardDescription>{periodStart} to {periodEnd} · Draft accounting depreciation, separate from capital allowances.</CardDescription></div><Button className="min-h-11 gap-2" onClick={add} disabled={readOnly}><Plus className="h-4 w-4"/> Add asset</Button></CardHeader>
+      <CardContent className="space-y-3">
+        <p className="text-sm text-muted-foreground">Confirm the available-for-use date and policy for every asset. The preview uses daily apportionment based on actual days in each calendar year, stops at disposal (excluding the disposal day), and never depreciates below residual value. Review whether that policy is appropriate before using it.</p>
+        {!data.assets.length && <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">No assets entered. Confirm separately whether the business has any fixed assets.</p>}
+        {schedule.rows.map(({asset,value,error}) => <div key={asset.id} className="rounded-xl border p-3 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2"><button type="button" className="flex min-h-11 min-w-0 flex-1 items-center gap-2 text-left" aria-expanded={expandedId===asset.id} onClick={()=>setExpandedId(expandedId===asset.id?null:asset.id)}><ChevronDown className="h-4 w-4 shrink-0"/><span className="font-medium">{asset.description || "New asset"}</span></button><Badge variant={error?"destructive":"secondary"}>{error?"Needs confirmation":"Calculated draft"}</Badge><Button variant="ghost" size="icon" disabled={readOnly} aria-label="Remove draft asset" onClick={()=>{onChange({...data,assets:data.assets.filter(a=>a.id!==asset.id)});setConfirmed(false);}}><Trash2 className="h-4 w-4"/></Button></div>
+          {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 text-sm">{[["Cost",asset.costPence],["Period charge",value?.charge],["Closing NBV",value?.closingNBV],["Disposal gain / (loss)",value?.disposalGain]].map(([label,amount])=><div key={String(label)} className="rounded-lg bg-muted/40 p-2"><div className="text-xs text-muted-foreground">{label}</div><div className="font-semibold tabular-nums">{fmt(amount as number|undefined)}</div></div>)}</div>
+          {expandedId===asset.id && <div className="grid gap-3 border-t pt-3 sm:grid-cols-2 xl:grid-cols-3">
+            <label className="space-y-1"><span className="text-xs font-medium">Description</span><Input value={asset.description} disabled={readOnly} onChange={e=>update(asset.id,{description:e.target.value})}/></label>
+            <div className="space-y-1"><Label>Category</Label><Select value={asset.category} disabled={readOnly} onValueChange={category=>update(asset.id,{category})}><SelectTrigger><SelectValue/></SelectTrigger><SelectContent>{categories.map(([id,label])=><SelectItem key={id} value={id}>{label}</SelectItem>)}</SelectContent></Select></div>
+            <div className="space-y-1"><Label>Accounting method</Label><Select value={asset.depreciationMethod} disabled={readOnly} onValueChange={value=>update(asset.id,{depreciationMethod:value as FixedAsset["depreciationMethod"]})}><SelectTrigger><SelectValue/></SelectTrigger><SelectContent><SelectItem value="straight_line">Straight line</SelectItem><SelectItem value="reducing_balance">Reducing balance</SelectItem><SelectItem value="none">No depreciation (justify)</SelectItem>{asset.depreciationMethod==="aia"&&<SelectItem value="aia" disabled>Legacy AIA — correct method</SelectItem>}</SelectContent></Select></div>
+            <label className="space-y-1"><span className="text-xs font-medium">Acquisition date</span><Input type="date" disabled={readOnly} value={asset.acquisitionDate} onChange={e=>update(asset.id,{acquisitionDate:e.target.value})}/></label>
+            <label className="space-y-1"><span className="text-xs font-medium">Available for use</span><Input type="date" disabled={readOnly} value={asset.availableForUseDate??""} onChange={e=>update(asset.id,{availableForUseDate:e.target.value})}/></label>
+            <MoneyField label="Cost (£)" value={asset.costPence} disabled={readOnly} onChange={costPence=>update(asset.id,{costPence})}/>
+            <MoneyField label="Residual value (£)" value={asset.residualPence} disabled={readOnly} onChange={residualPence=>update(asset.id,{residualPence})}/>
+            <MoneyField label="Opening accumulated depreciation (£)" value={asset.bfDepreciationPence} disabled={readOnly} onChange={bfDepreciationPence=>update(asset.id,{bfDepreciationPence})}/>
+            {asset.depreciationMethod==="straight_line"&&<label className="space-y-1"><span className="text-xs font-medium">Useful life (years)</span><Input type="number" min="0.01" step="0.1" disabled={readOnly} value={asset.usefulLifeYears} onChange={e=>update(asset.id,{usefulLifeYears:Number(e.target.value)})}/></label>}
+            {asset.depreciationMethod==="reducing_balance"&&<label className="space-y-1"><span className="text-xs font-medium">Annual reducing balance (%)</span><Input type="number" min="0.01" max="100" step="0.1" disabled={readOnly} value={asset.rbRate} onChange={e=>update(asset.id,{rbRate:Number(e.target.value)})}/></label>}
+            <label className="space-y-1"><span className="text-xs font-medium">Disposal date (if sold / retired)</span><Input type="date" disabled={readOnly} value={asset.disposalDate} onChange={e=>update(asset.id,{disposalDate:e.target.value})}/></label>
+            <MoneyField label="Disposal proceeds (£)" value={asset.disposalPence} disabled={readOnly} onChange={disposalPence=>update(asset.id,{disposalPence})}/>
+            <label className="space-y-1 sm:col-span-2 xl:col-span-3"><span className="text-xs font-medium">Accountant policy / evidence confirmation</span><Textarea disabled={readOnly} value={asset.policyNote??""} onChange={e=>update(asset.id,{policyNote:e.target.value})} placeholder="Confirm useful life, residual value, availability, depreciation convention and supporting records. Separate land from depreciable buildings."/></label>
+          </div>}
+        </div>)}
+      </CardContent></Card>
+    <Card className="workspace-panel"><CardHeader><CardTitle className="text-base">Fixed asset movement workpaper</CardTitle><CardDescription>Totals are unavailable if any asset is incomplete. Disposal proceeds affect profit or loss, not the remaining asset cost.</CardDescription></CardHeader><CardContent className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{[
+      ["Opening cost",totals?.openingCost],["Additions",totals?.additions],["Cost removed on disposal",totals?.disposalCost],["Closing cost",totals?.closingCost],["Opening accumulated depreciation",totals?.openingDepreciation],["Period depreciation",totals?.charge],["Depreciation removed on disposal",totals?.disposalDepreciation],["Closing accumulated depreciation",totals?.closingDepreciation],["Closing carrying value",totals?.closingNBV],["Disposal proceeds",totals?.proceeds],["Disposal gain / (loss)",totals?.disposalGain]
+    ].map(([label,amount])=><div key={String(label)} className="rounded-lg border p-3"><p className="text-xs text-muted-foreground">{label}</p><p className="font-semibold tabular-nums">{fmt(amount as number|undefined)}</p></div>)}</CardContent></Card>
+    <Card><CardHeader><CardTitle className="text-base">Proposed depreciation adjustment</CardTitle><CardDescription>Explicitly approve a balanced workpaper adjustment. This does not post a journal or change tax allowances. Disposal entries are reviewed separately.</CardDescription></CardHeader><CardContent className="space-y-3">
+      <p className="text-lg font-semibold tabular-nums">{fmt(totals?.charge)}</p>
+      {onAdjustments && <><div className="grid gap-3 sm:grid-cols-2"><div className="space-y-1"><Label>Debit depreciation expense</Label><Select value={expense} disabled={readOnly} onValueChange={v=>{setExpense(v);setConfirmed(false);}}><SelectTrigger><SelectValue placeholder="Select expense account"/></SelectTrigger><SelectContent>{entries.filter(e=>e.account_type==="expense").map(e=><SelectItem key={e.account_code} value={e.account_code}>{e.account_code} · {e.account_name}</SelectItem>)}</SelectContent></Select></div><div className="space-y-1"><Label>Credit accumulated depreciation</Label><Select value={contra} disabled={readOnly} onValueChange={v=>{setContra(v);setConfirmed(false);}}><SelectTrigger><SelectValue placeholder="Select contra-asset account"/></SelectTrigger><SelectContent>{entries.filter(e=>e.account_type==="asset").map(e=><SelectItem key={e.account_code} value={e.account_code}>{e.account_code} · {e.account_name}</SelectItem>)}</SelectContent></Select></div></div>
+        <label className="flex items-start gap-2 text-sm"><Checkbox checked={confirmed} disabled={readOnly} onCheckedChange={value=>setConfirmed(value===true)}/>I have checked the accounts and confirm this charge has not already been included in the ledger or adjustments.</label>
+        <Button disabled={readOnly||!confirmed||!expense||!contra||!totals?.charge} onClick={()=>{try{onAdjustments(applyDepreciationDraft(entries,totals!.charge,expense,contra));setConfirmed(false);toast.success("Balanced draft adjustment added. Save the trial balance and review the workpaper.");}catch(e){toast.error(e instanceof Error?e.message:"Adjustment unavailable");}}}><Calculator className="mr-2 h-4 w-4"/> Apply to draft trial balance</Button></>}
+      <p className="text-xs text-muted-foreground">Tax capital allowances require separate eligibility, tax-pool balances, period rules and accountant confirmation. No AIA or WDA is automatically calculated from this register.</p>
+    </CardContent></Card>
+  </div>;
 }
