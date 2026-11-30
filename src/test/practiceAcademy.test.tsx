@@ -2,9 +2,9 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import PracticeAcademy from '@/pages/PracticeAcademy';
-const state=vi.hoisted(()=>({staff:true,allowed:true}));
-vi.mock('@/hooks/useWorkspaceNavigation',()=>({useWorkspaceNavigation:()=>({loading:false,access:{staff:state.staff},hasWorkspace:()=>state.allowed})}));
-afterEach(()=>{cleanup();state.staff=true;state.allowed=true;});
+const state=vi.hoisted(()=>({staff:true,allowed:true,tenant:'practice-a',user:'staff-a'}));
+vi.mock('@/hooks/useWorkspaceNavigation',()=>({useWorkspaceNavigation:()=>({loading:false,tenantId:state.tenant,user:{id:state.user},access:{staff:state.staff,role:'firm_owner'},hasWorkspace:()=>state.allowed})}));
+afterEach(()=>{cleanup();state.staff=true;state.allowed=true;state.tenant='practice-a';state.user='staff-a';});
 describe('practice academy',()=>{
   it('updates session knowledge checks and opens authorised workspace',()=>{
     render(<MemoryRouter><PracticeAcademy/></MemoryRouter>);
@@ -16,6 +16,18 @@ describe('practice academy',()=>{
     fireEvent.click(screen.getByRole('radio',{name:'The preparer using the same identity'}));
     expect(screen.getByText('Try again.')).toBeInTheDocument();
     expect(screen.getByText('1 of 4 knowledge checks correct in this session')).toBeInTheDocument();
+  });
+  it('resets learning answers when the active practice or staff identity changes',()=>{
+    const {rerender}=render(<MemoryRouter><PracticeAcademy/></MemoryRouter>);
+    fireEvent.click(screen.getByRole('radio',{name:'Check the original and resolve the discrepancy'}));
+    expect(screen.getByText('1 of 4 knowledge checks correct in this session')).toBeInTheDocument();
+    state.tenant='practice-b';
+    rerender(<MemoryRouter><PracticeAcademy/></MemoryRouter>);
+    expect(screen.getByText('0 of 4 knowledge checks correct in this session')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('radio',{name:'Check the original and resolve the discrepancy'}));
+    state.user='staff-b';
+    rerender(<MemoryRouter><PracticeAcademy/></MemoryRouter>);
+    expect(screen.getByText('0 of 4 knowledge checks correct in this session')).toBeInTheDocument();
   });
   it('hides unavailable module links',()=>{
     state.allowed=false;
