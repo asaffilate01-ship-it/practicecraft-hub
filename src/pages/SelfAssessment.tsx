@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { usePermissions } from "@/hooks/usePermissions";
-import { useAuth } from "@/contexts/AuthContext";
-import { accountsWorkspaceLink, validAccountingDate } from "@/lib/bookkeepingHandoff";
+import { useWorkspaceNavigation } from "@/hooks/useWorkspaceNavigation";
+import { accountsWorkspaceLink } from "@/lib/bookkeepingHandoff";
+import { buildSelfAssessmentPeriod, selfAssessmentForm } from "@/lib/selfAssessmentPreparation";
 import { useClientContext } from "@/contexts/ClientContext";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -37,9 +38,10 @@ const statusConfig: Record<string, { label: string; variant: "default" | "second
 };
 
 export default function SelfAssessment() {
-  const { tenantId, userKind, loading, can } = usePermissions();
-  const { user } = useAuth();
-  const allowed = !!tenantId && !!user && !loading && userKind === "staff" && can("accounts", "view");
+  const { can } = usePermissions();
+  const nav=useWorkspaceNavigation();
+  const {tenantId,user,loading}=nav;
+  const allowed = !!tenantId && !!user && !loading && nav.hasWorkspace("/self-assessment");
   const mayPrepare = allowed && can("accounts", "prepare");
   const { selectedClientId } = useClientContext();
   const navigate = useNavigate();
@@ -51,63 +53,64 @@ export default function SelfAssessment() {
   const [newTaxYearStart, setNewTaxYearStart] = useState("");
   const [newTaxYearEnd, setNewTaxYearEnd] = useState("");
 
-  const { data: periods = [], isLoading, isError, isSuccess, refetch } = useQuery({
-    queryKey: ["sa-periods", tenantId, user?.id, selectedClientId, allowed],
+  useEffect(()=>{setShowNewPeriod(false);setNewPeriodClientId("");setNewPeriodType("sa100");setNewTaxYearStart("");setNewTaxYearEnd("");setFilterForm("all");},[tenantId,user?.id,nav.access.role,selectedClientId,mayPrepare]);
+  const { data: periodData, isLoading, isError, isSuccess, refetch } = useQuery({
+    queryKey: ["sa-periods", tenantId, user?.id, nav.access.role, selectedClientId, allowed],
     queryFn: async () => {
       let q = supabase
         .from("accounts_periods")
-        .select("*, clients(legal_name, entity_type, utr)")
+        .select("id,client_id,period_start,period_end,period_type,filing_deadline,sa_status,status,updated_at,clients!inner(legal_name,entity_type)",{count:"exact"})
+        .eq("clients.tenant_id",tenantId!)
         .eq("tenant_id", tenantId!)
         .in("period_type", ["sa100", "sa800", "sa900"])
         .order("filing_deadline", { ascending: true });
       if (selectedClientId) q = q.eq("client_id", selectedClientId);
-      const { data, error } = await q.limit(200);
+      const { data, error, count } = await q.limit(200);
       if (error) throw error;
-      return data ?? [];
+      if (!data || count==null) throw new Error("Return coverage unavailable");
+      return {rows:data,count};
     },
     enabled: allowed,
   });
 
-  const { data: clients = [], isError: clientsError } = useQuery({
-    queryKey: ["clients-sa", tenantId, user?.id, selectedClientId, allowed],
-    queryFn: async () => {
-      let q = supabase.from("clients").select("id, legal_name, entity_type").eq("tenant_id", tenantId!).eq("status", "active").in("entity_type", ["sole_trader", "partnership", "trust"]);
-      if (selectedClientId) q = q.eq("id", selectedClientId);
-      const { data, error } = await q.order("legal_name");
-      if (error) throw error;
-      return data ?? [];
+  const periods=isError?[]:periodData?.rows??[];
+  const {data:clients=[],isError:clientsError,isSuccess:clientsReady}=useQuery({
+    queryKey:["clients-sa",tenantId,user?.id,nav.access.role,selectedClientId,mayPrepare],
+    queryFn:async()=>{
+      let q=supabase.from("clients").select("id,legal_name,entity_type",{count:"exact"}).eq("tenant_id",tenantId!).eq("status","active").in("entity_type",["sole_trader","partnership","trust"]);
+      if(selectedClientId)q=q.eq("id",selectedClientId);
+      const {data,error,count}=await q.order("legal_name");
+      if(error)throw error;
+      if(!data||count!==data.length)throw new Error("Incomplete client options");
+      return data;
     },
-    enabled: allowed,
+    enabled:mayPrepare,
   });
-
-  const createPeriod = useMutation({
-    mutationFn: async () => {
-      const client = clients.find(c => c.id === newPeriodClientId);
-      if (!mayPrepare || clientsError || !client || (selectedClientId && client.id !== selectedClientId)) throw new Error("Choose an authorised client");
-      const expected = client.entity_type === "partnership" ? "sa800" : client.entity_type === "trust" ? "sa900" : "sa100";
-      if (newPeriodType !== expected) throw new Error("The return type must match the client entity");
-      if (!validAccountingDate(newTaxYearStart) || !validAccountingDate(newTaxYearEnd) || !newTaxYearStart.endsWith("-04-06") || newTaxYearEnd !== `${Number(newTaxYearStart.slice(0,4))+1}-04-05`) throw new Error("Choose a full tax year from 6 April to the following 5 April");
-      const { error } = await supabase.from("accounts_periods").insert({
-        tenant_id: tenantId!,
-        client_id: newPeriodClientId,
-        period_start: newTaxYearStart,
-        period_end: newTaxYearEnd,
-        period_type: newPeriodType,
-        accounts_standard: "FRS 105",
-        filing_deadline: null,
-        status: "not_started",
-        sa_status: "not_started",
-      });
-      if (error) throw error;
+  const chooseClient=(id:string)=>{
+    setNewPeriodClientId(id);
+    const client=clients.find(c=>c.id===id);
+    setNewPeriodType(client?selfAssessmentForm(client.entity_type)??"sa100":"sa100");
+  };
+  const createPeriod=useMutation({
+    mutationFn:async()=>{
+      const client=clients.find(c=>c.id===newPeriodClientId);
+      if(!mayPrepare||!tenantId||clientsError||!clientsReady||!client||(selectedClientId&&client.id!==selectedClientId))throw new Error("Choose an authorised client");
+      const payload=buildSelfAssessmentPeriod({tenantId,clientId:client.id,entityType:client.entity_type,form:newPeriodType,start:newTaxYearStart,end:newTaxYearEnd});
+      const {data:existing,error:lookupError}=await supabase.from("accounts_periods").select("id").eq("tenant_id",tenantId).eq("client_id",client.id).eq("period_type",payload.period_type).eq("period_start",payload.period_start).eq("period_end",payload.period_end).limit(1);
+      if(lookupError||!existing)throw new Error("Cannot verify existing return periods");
+      if(existing.length)throw new Error("A return for this client, form and tax year already exists");
+      const {error}=await supabase.from("accounts_periods").insert(payload);
+      if(error)throw error;
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["sa-periods"] });
-      setShowNewPeriod(false);
-      toast.success("SA period created");
+    onSuccess:()=>{
+      void queryClient.invalidateQueries({queryKey:["sa-periods"]});
+      void queryClient.invalidateQueries({queryKey:["accounts-periods"]});
+      void queryClient.invalidateQueries({queryKey:["practice-operations"]});
+      setShowNewPeriod(false);setNewTaxYearStart("");setNewTaxYearEnd("");
+      toast.success("Self Assessment preparation period created");
     },
-    onError: (err: any) => toast.error(err.message),
+    onError:(err:Error)=>toast.error(err.message),
   });
-
   const count = (n: number) => allowed && isSuccess && !isError ? n : "—";
   const filtered = filterForm === "all"
     ? periods
@@ -129,7 +132,7 @@ export default function SelfAssessment() {
               ))}
             </SelectContent>
           </Select>
-          <Button className="gap-1.5" disabled={!mayPrepare || clientsError} onClick={() => { setNewPeriodClientId(""); setShowNewPeriod(true); }}>
+          <Button className="gap-1.5" disabled={!mayPrepare || !clientsReady || clientsError} onClick={() => { chooseClient(selectedClientId || ""); setShowNewPeriod(true); }}>
             <Plus className="w-4 h-4" /> New SA Return
           </Button>
         </>} />
@@ -137,16 +140,18 @@ export default function SelfAssessment() {
       <Card className="border-warning/30 bg-warning/5"><CardContent className="flex items-start gap-2 pt-4 text-sm"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" /><p>Preparation only: TaxLounge does not yet generate or file current-year Self Assessment returns. Any existing “submitted” status is a legacy workflow record and must be checked against an HMRC receipt.</p></CardContent></Card>
 
       {isError && <div role="alert" className="rounded border p-3">Tax records unavailable. <Button variant="outline" onClick={() => void refetch()}>Retry</Button></div>}
-      <p className="text-xs text-muted-foreground">Counts cover up to 200 visible return records. Confirm filing deadlines individually; a new record does not assign an assumed deadline.</p>
+      <p className="text-xs text-muted-foreground">Counts cover loaded return records only. Confirm filing deadlines individually; a new record does not assign an assumed deadline.</p>
+      {periodData&&!isError&&<p role="status" className="text-sm text-muted-foreground">Showing {periods.length} of {periodData.count} recorded returns before the form filter.</p>}
+      {mayPrepare&&clientsError&&<p role="alert" className="text-destructive text-sm">Client selection unavailable. Select a client or refresh before creating a return.</p>}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <KPICard title="Total Returns" value={count(filtered.length)} change="All SA returns" changeType="neutral" icon={FileText} iconColor="bg-muted" />
+        <KPICard title="Loaded Returns" value={count(filtered.length)} change="Current form filter" changeType="neutral" icon={FileText} iconColor="bg-muted" />
         <KPICard title="In Progress" value={count(inProgress)} change="Being prepared" changeType={inProgress > 0 ? "negative" : "positive"} icon={Calculator} iconColor="bg-warning/10" />
         <KPICard title="Deadline review" value="Required" change="Check return-specific dates" changeType="neutral" icon={Clock} iconColor="bg-[hsl(var(--info))]/10" />
         <KPICard title="Legacy submitted status" value={count(submitted)} change="Verify against HMRC receipt" changeType="neutral" icon={CheckCircle2} iconColor="bg-[hsl(var(--success))]/10" />
       </div>
 
       {!isError && <Tabs defaultValue="active">
-        <TabsList>
+        <TabsList className="h-auto flex-wrap justify-start">
           <TabsTrigger value="active">Active ({filtered.filter((p: any) => p.sa_status !== "submitted").length})</TabsTrigger>
           <TabsTrigger value="submitted">Legacy submitted ({submitted})</TabsTrigger>
         </TabsList>
@@ -248,7 +253,7 @@ export default function SelfAssessment() {
                         <TableCell>{p.period_start} — {p.period_end}</TableCell>
                         <TableCell>{p.updated_at?.slice(0, 10)}</TableCell>
                         <TableCell>
-                          <Badge variant="default" className="gap-1">
+                          <Badge variant="outline" className="gap-1">
                             <CheckCircle2 className="w-3 h-3" /> Legacy status
                           </Badge>
                         </TableCell>
@@ -273,19 +278,13 @@ export default function SelfAssessment() {
       <Dialog open={showNewPeriod} onOpenChange={setShowNewPeriod}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Create Self Assessment Return</DialogTitle>
+            <DialogTitle>Create Self Assessment Preparation Period</DialogTitle>
+            <p className="text-sm text-muted-foreground">Local tax preparation record only. The existing accounts framework field is not a determination of the appropriate statutory reporting framework. Verify the tax year and filing deadline independently.</p>
           </DialogHeader>
           <div className="space-y-4">
             <div className="space-y-2">
               <Label>Client</Label>
-              <Select value={newPeriodClientId} onValueChange={(v) => {
-                setNewPeriodClientId(v);
-                const c = clients.find((cl: any) => cl.id === v);
-                if (c) {
-                  const et = (c as any).entity_type;
-                  setNewPeriodType(et === "partnership" ? "sa800" : et === "trust" ? "sa900" : "sa100");
-                }
-              }}>
+              <Select value={newPeriodClientId} onValueChange={chooseClient}>
                 <SelectTrigger><SelectValue placeholder="Select client" /></SelectTrigger>
                 <SelectContent>
                   {clients.map((c: any) => (
@@ -296,14 +295,7 @@ export default function SelfAssessment() {
             </div>
             <div className="space-y-2">
               <Label>Form Type</Label>
-              <Select value={newPeriodType} onValueChange={setNewPeriodType}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="sa100">SA100 — Individual</SelectItem>
-                  <SelectItem value="sa800">SA800 — Partnership</SelectItem>
-                  <SelectItem value="sa900">SA900 — Trust</SelectItem>
-                </SelectContent>
-              </Select>
+              <p className="rounded-lg border bg-muted/30 p-3 text-sm">{newPeriodClientId ? newPeriodType.toUpperCase() : "Select a client to determine the supported form."}</p>
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-2">
@@ -315,7 +307,7 @@ export default function SelfAssessment() {
                 <Input type="date" value={newTaxYearEnd} onChange={(e) => setNewTaxYearEnd(e.target.value)} placeholder="e.g. 2025-04-05" />
               </div>
             </div>
-            <Button className="w-full" onClick={() => createPeriod.mutate()} disabled={!mayPrepare || clientsError || createPeriod.isPending || !newPeriodClientId || !newTaxYearStart || !newTaxYearEnd}>
+            <Button className="w-full" onClick={() => createPeriod.mutate()} disabled={!mayPrepare || !clientsReady || clientsError || createPeriod.isPending || !newPeriodClientId || !newTaxYearStart || !newTaxYearEnd}>
               Create Return
             </Button>
           </div>
