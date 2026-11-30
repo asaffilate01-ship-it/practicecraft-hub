@@ -48,6 +48,20 @@ describe('practice operations journeys', () => {
     expect(screen.queryByRole('link', { name: /Payroll & people/ })).not.toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Accounts & review/ })).toBeInTheDocument();
   });
+  it('renders responsive work items with visible status and review controls', () => {
+    render(<MemoryRouter><PracticeOperations /></MemoryRouter>);
+    expect(screen.getAllByRole('article')).toHaveLength(2);
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Review Acme payroll' }));
+    expect(screen.getByRole('link', { name: /Open payroll workspace/ })).toHaveAttribute('href', '/payroll/runs/a');
+  });
+  it('dismisses review details when switching clients', () => {
+    const { rerender } = render(<MemoryRouter><PracticeOperations /></MemoryRouter>);
+    fireEvent.click(screen.getByRole('button', { name: 'Review Acme payroll' }));
+    state.client = 'b';
+    rerender(<MemoryRouter><PracticeOperations /></MemoryRouter>);
+    expect(screen.queryByRole('link', { name: /Open payroll workspace/ })).not.toBeInTheDocument();
+  });
   it('shows incomplete-data failures instead of a success message', () => {
     state.errors = ['payroll'];
     render(<MemoryRouter><PracticeOperations /></MemoryRouter>);
