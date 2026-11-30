@@ -5,7 +5,7 @@ import {
   Landmark, Zap, UserPlus, ClipboardList, FileQuestion, PenTool,
   Eye, Crown, ChevronDown, HardHat, TrendingUp, Code2, PiggyBank,
   Globe, CalendarDays, Upload, FileSpreadsheet,
-  ScanSearch,
+  ScanSearch, GraduationCap,
 } from "lucide-react";
 import { canUseModule, type StaffRole } from "@/practice/auth/staffSession";
 
@@ -31,6 +31,7 @@ export const navGroups: NavGroup[] = [
     defaultOpen: true,
     items: [
       { title: "Overview", url: "/", icon: LayoutDashboard },
+      { title: "Practice Academy", url: "/academy", icon: GraduationCap },
       { title: "Practice analytics", url: "/analytics", icon: BarChart3, permission: ["reports", "view"], featureKey:"reports", moduleKey:"reports" },
       { title: "Clients", url: "/clients", icon: Users, permission: ["clients", "view"], featureKey: "clients", moduleKey: "clients" },
       { title: "Tasks", url: "/tasks", icon: CheckSquare, permission: ["tasks", "view"], featureKey: "tasks", moduleKey: "tasks" },
