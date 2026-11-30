@@ -69,7 +69,7 @@ export default function BankFeeds() {
     setConnForm({ client_id: selectedClientId ?? "", account_name: "", account_number_masked: "", sort_code: "", provider: "manual", ledger_account_id: "" });
   }, [tenantId, user?.id, nav.access.role, selectedClientId, mayEditLedger]);
 
-  const { data: clients = [], isError: clientsError } = useQuery({
+  const { data: clients = [], isError: clientsError, isSuccess: clientsReady } = useQuery({
     queryKey: ["clients-list", tenantId, user?.id, nav.access.role, allowed, selectedClientId],
     queryFn: async () => {
       let request = supabase.from("clients").select("id, legal_name").eq("tenant_id", tenantId!).order("legal_name");
@@ -118,7 +118,7 @@ export default function BankFeeds() {
     enabled: allowed,
   });
 
-  const { data: accounts = [], isError: accountsError } = useQuery({
+  const { data: accounts = [], isError: accountsError, isSuccess: accountsReady } = useQuery({
     queryKey: ["chart_of_accounts", tenantId, user?.id, nav.access.role, allowed],
     queryFn: async () => {
       const { data, error } = await supabase.from("chart_of_accounts").select("id, code, name, is_active, account_type").eq("tenant_id", tenantId!).order("code");
@@ -128,7 +128,7 @@ export default function BankFeeds() {
     enabled: allowed,
   });
 
-  const canEditLedger = mayEditLedger && !clientsError && !connectionsError && !transactionsError && !accountsError && !loadingConns && !loadingTxns;
+  const canEditLedger = mayEditLedger && clientsReady && accountsReady && !clientsError && !connectionsError && !transactionsError && !accountsError && !loadingConns && !loadingTxns;
   const addConnection = useMutation({
     mutationFn: async () => {
       if (!profile?.tenant_id || !canEditLedger) throw new Error("Bank account editing is not authorised");
@@ -280,27 +280,24 @@ export default function BankFeeds() {
       // Validate every row and bank/client binding before performing any irreversible RPC.
       for (const transaction of confirmed) {
         requireConsistentBankTransaction(transaction, connections, profile.tenant_id, selectedClientId);
-        if (!transaction.bank_connection?.ledger_account_id ||
-            !accounts.some((account: any) => account.id === transaction.bank_connection.ledger_account_id)) {
-          throw new Error("A confirmed transaction has no valid bank/cash ledger mapping in this practice");
-        }
-        if (!accounts.some((account: any) => account.id === transaction.confirmed_account_id)) {
-          throw new Error("A confirmed transaction has an unavailable ledger category");
-        }
+        const conn = requireManualBankConnection(connections.find(c=>c.id===transaction.bank_connection_id), profile.tenant_id, selectedClientId);
+        if (conn.ledger_account_id !== transaction.bank_connection?.ledger_account_id) throw new Error("Bank mapping changed; refresh before posting");
+        requireReviewCategory(transaction.confirmed_account_id!, conn.ledger_account_id, accounts);
       }
       let posted = 0;
       for (const t of confirmed as any[]) {
         const { error } = await supabase.rpc("post_bank_transaction", { p_transaction_id: t.id });
-        if (error) throw error;
+        if (error) throw new Error(`Posting stopped after ${posted} confirmed requests. Refresh and inspect the ledger before retrying.`);
         posted += 1;
       }
       return posted;
     },
     onSuccess: (count) => {
       queryClient.invalidateQueries({ queryKey: ["bank_transactions"] });
+      void queryClient.invalidateQueries({ queryKey: ["journal_entries"] });
       toast.success(`${count} posting requests completed. Check refreshed transaction statuses and the ledger.`);
     },
-    onError: (e: any) => toast.error(e.message),
+    onError: (e: Error) => { void queryClient.invalidateQueries({ queryKey: ["bank_transactions"] }); void queryClient.invalidateQueries({ queryKey: ["journal_entries"] }); toast.error(e.message); },
   });
 
   const confirmedCount = transactions.filter((t: any) => t.categorisation_status === "confirmed").length;
