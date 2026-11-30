@@ -17,6 +17,7 @@ import { RouteErrorBoundary } from "@/components/RouteErrorBoundary";
 
 // Route-level splitting keeps the mobile shell small. A module is downloaded
 // only when the user opens it.
+const PracticeAcademy = lazy(() => import("@/pages/PracticeAcademy"));
 const PracticeOperations = lazy(() => import("@/pages/PracticeOperations"));
 const Dashboard = lazy(() => import("@/pages/Dashboard"));
 const Clients = lazy(() => import("@/pages/Clients"));
@@ -226,6 +227,8 @@ const AppRoutes = () => (
     <Route path="/" element={<Protected><PracticeOperations /></Protected>} />
     <Route path="/analytics" element={<Guarded module="reports" action="view"><Dashboard /></Guarded>} />
     <Route path="/operations" element={<Protected><PracticeOperations /></Protected>} />
+
+    <Route path="/academy" element={<Protected><PracticeAcademy /></Protected>} />
 
     {/* ── Clients ──────────────────────────────────────── */}
     <Route path="/clients" element={<Guarded module="clients" action="view"><Clients /></Guarded>} />
