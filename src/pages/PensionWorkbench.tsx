@@ -1,242 +1,94 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
-import { usePermissions } from "@/hooks/usePermissions";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { useWorkspaceNavigation } from "@/hooks/useWorkspaceNavigation";
+import { useClientContext } from "@/contexts/ClientContext";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Building2, DollarSign, Plus, PiggyBank, UserCheck, Users } from "lucide-react";
+import { PiggyBank, RefreshCw } from "lucide-react";
 import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
 
-const statusColors: Record<string, string> = {
-  active: "bg-emerald-500/10 text-emerald-700 border-emerald-200",
-  inactive: "bg-muted text-muted-foreground",
-  enrolled: "bg-emerald-500/10 text-emerald-700 border-emerald-200",
-  opted_out: "bg-amber-500/10 text-amber-700 border-amber-200",
-  postponed: "bg-blue-500/10 text-blue-700 border-blue-200",
-  calculated: "bg-muted text-muted-foreground",
-  submitted: "bg-emerald-500/10 text-emerald-700 border-emerald-200",
-  paid: "bg-emerald-500/10 text-emerald-700 border-emerald-200",
-};
+const money=(value:unknown)=>typeof value==="number"&&Number.isSafeInteger(value)?new Intl.NumberFormat("en-GB",{style:"currency",currency:"GBP"}).format(value/100):"—";
+const percent=(value:unknown)=>typeof value==="number"&&Number.isFinite(value)?value+"%":"—";
+const tabs=["Schemes","Enrolments","Contributions"] as const;
+type Tab=typeof tabs[number];
 
-const fmt = (pence: number) => `£${(pence / 100).toLocaleString("en-GB", { minimumFractionDigits: 2 })}`;
-
-export default function PensionWorkbench() {
-  const { tenantId } = usePermissions();
-  const [tab, setTab] = useState("schemes");
-
-  const { data: schemes = [] } = useQuery({
-    queryKey: ["pension-schemes", tenantId],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("pension_schemes")
-        .select("*, clients(legal_name)")
-        .eq("tenant_id", tenantId!)
-        .order("created_at", { ascending: false });
-      if (error) throw error;
-      return data || [];
-    },
-    enabled: !!tenantId,
+export default function PensionWorkbench(){
+  const nav=useWorkspaceNavigation();
+  const {selectedClientId,selectedClientName}=useClientContext();
+  const {tenantId,user}=nav;
+  const allowed=!!tenantId&&!!user&&!nav.loading&&nav.hasWorkspace("/pensions");
+  const [tab,setTab]=useState<Tab>("Schemes");
+  const scope=[tenantId,user?.id,nav.access.role,selectedClientId,allowed];
+  const schemes=useQuery({
+    queryKey:["pension-schemes",...scope],enabled:allowed,
+    queryFn:async()=>{
+      let q=supabase.from("pension_schemes").select("id,provider,scheme_reference,contribution_employee_pct,contribution_employer_pct,staging_date,status,clients(legal_name)",{count:"exact"}).eq("tenant_id",tenantId!);
+      if(selectedClientId)q=q.eq("client_id",selectedClientId);
+      const {data,error,count}=await q.order("created_at",{ascending:false});
+      if(error)throw error;
+      if(!data||count!==data.length)throw new Error("Incomplete scheme records");
+      return data;
+    }
   });
-
-  const { data: enrolments = [] } = useQuery({
-    queryKey: ["pension-enrolments", tenantId],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("pension_enrolments")
-        .select("*, pension_schemes(provider, clients(legal_name))")
-        .eq("tenant_id", tenantId!)
-        .order("created_at", { ascending: false });
-      if (error) throw error;
-      return data || [];
-    },
-    enabled: !!tenantId,
+  const enrolments=useQuery({
+    queryKey:["pension-enrolments",...scope],enabled:allowed,
+    queryFn:async()=>{
+      let q=supabase.from("pension_enrolments").select("id,employee_id,enrolment_type,employee_contribution_pct,employer_contribution_pct,status,pension_schemes!inner(provider,clients(legal_name))",{count:"exact"}).eq("tenant_id",tenantId!).eq("pension_schemes.tenant_id",tenantId!);
+      if(selectedClientId)q=q.eq("pension_schemes.client_id",selectedClientId);
+      const {data,error,count}=await q.order("created_at",{ascending:false});
+      if(error)throw error;
+      if(!data||count!==data.length)throw new Error("Incomplete enrolment records");
+      return data;
+    }
   });
-
-  const { data: contributions = [] } = useQuery({
-    queryKey: ["pension-contributions", tenantId],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("pension_contributions")
-        .select("*, pension_schemes(provider, clients(legal_name))")
-        .eq("tenant_id", tenantId!)
-        .order("created_at", { ascending: false })
-        .limit(50);
-      if (error) throw error;
-      return data || [];
-    },
-    enabled: !!tenantId,
+  const contributions=useQuery({
+    queryKey:["pension-contributions",...scope],enabled:allowed,
+    queryFn:async()=>{
+      let q=supabase.from("pension_contributions").select("id,period,qualifying_earnings_pence,employee_contribution_pence,employer_contribution_pence,total_contribution_pence,status,pension_schemes!inner(provider,clients(legal_name))",{count:"exact"}).eq("tenant_id",tenantId!).eq("pension_schemes.tenant_id",tenantId!);
+      if(selectedClientId)q=q.eq("pension_schemes.client_id",selectedClientId);
+      const {data,error,count}=await q.order("created_at",{ascending:false}).limit(50);
+      if(error)throw error;
+      if(!data||count==null)throw new Error("Contribution coverage unknown");
+      return {rows:data,count};
+    }
   });
-
-  const totalContributions = contributions.reduce((s, c: any) => s + (c.total_contribution_pence || 0), 0);
-  const activeEnrolments = enrolments.filter((e: any) => e.status === "enrolled").length;
-
-  return (
-    <div className="space-y-6">
-      <WorkspacePageHeader eyebrow="Payroll compliance" title="Pension Auto-Enrolment" icon={PiggyBank} description="Manage workplace pension schemes, employee enrolments, opt-outs and contribution submissions." />
-
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <Card><CardContent className="pt-4">
-          <div className="text-xs text-muted-foreground uppercase tracking-wide">Schemes</div>
-          <div className="text-2xl font-bold mt-1">{schemes.length}</div>
-        </CardContent></Card>
-        <Card><CardContent className="pt-4">
-          <div className="text-xs text-muted-foreground uppercase tracking-wide">Active Enrolments</div>
-          <div className="text-2xl font-bold mt-1">{activeEnrolments}</div>
-        </CardContent></Card>
-        <Card><CardContent className="pt-4">
-          <div className="text-xs text-muted-foreground uppercase tracking-wide">Opt-Outs</div>
-          <div className="text-2xl font-bold mt-1">{enrolments.filter((e: any) => e.status === "opted_out").length}</div>
-        </CardContent></Card>
-        <Card><CardContent className="pt-4">
-          <div className="text-xs text-muted-foreground uppercase tracking-wide">Total Contributions</div>
-          <div className="text-2xl font-bold mt-1">{fmt(totalContributions)}</div>
-        </CardContent></Card>
+  if(nav.loading)return <p role="status">Checking pension access…</p>;
+  if(!allowed)return <p role="alert">Pension workspace access unavailable.</p>;
+  const schemeRows=schemes.isError?undefined:schemes.data;
+  const enrolmentRows=enrolments.isError?undefined:enrolments.data;
+  const contributionData=contributions.isError?undefined:contributions.data;
+  const contributionRows=contributionData?.rows;
+  const total=contributionRows?.every(r=>Number.isSafeInteger(r.total_contribution_pence))?contributionRows.reduce((sum,r)=>sum+r.total_contribution_pence,0):undefined;
+  const failed=schemes.isError||enrolments.isError||contributions.isError;
+  const pending=schemes.isPending||enrolments.isPending||contributions.isPending;
+  const refresh=()=>{void schemes.refetch();void enrolments.refetch();void contributions.refetch();};
+  const selected=tab==="Schemes"?schemeRows:tab==="Enrolments"?enrolmentRows:contributionRows;
+  return <div className="space-y-6">
+    <WorkspacePageHeader eyebrow="Payroll compliance" title="Pension records" icon={PiggyBank} description="Review recorded workplace pension schemes, enrolments and contributions."/>
+    <div className="flex flex-wrap items-center justify-between gap-3"><p className="text-sm text-muted-foreground">{selectedClientName?"Client: "+selectedClientName:"All authorised clients"}</p><Button variant="outline" className="min-h-11" disabled={schemes.isFetching||enrolments.isFetching||contributions.isFetching} onClick={refresh}><RefreshCw aria-hidden="true" className="mr-2 h-4 w-4"/>Refresh records</Button></div>
+    <p className="rounded-lg border bg-card p-4 text-sm text-muted-foreground">Read-only pension review. This workspace does not assess auto-enrolment, create schemes, transmit contributions or verify provider acceptance or payment. {nav.hasWorkspace("/payroll")&&<Link to="/payroll" className="font-medium underline">Open payroll workbench</Link>}</p>
+    {failed&&<p role="alert" className="text-destructive">Some pension records could not be loaded completely. Refresh before relying on the figures.</p>}
+    {pending&&<p role="status">Loading pension records…</p>}
+    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">{[
+      ["Schemes",schemeRows?.length??"—"],
+      ["Active enrolments",enrolmentRows?.filter(e=>e.status==="enrolled").length??"—"],
+      ["Opt-outs",enrolmentRows?.filter(e=>e.status==="opted_out").length??"—"],
+      ["Loaded contributions",money(total)]
+    ].map(([label,value])=><div key={label} className="min-w-0 rounded-xl border bg-card p-4"><p className="text-xs text-muted-foreground">{label}</p><p className="mt-2 break-words text-xl font-semibold tabular-nums">{value}</p></div>)}</div>
+    <section aria-label="Pension records" className="rounded-xl border bg-card">
+      <div className="flex flex-wrap gap-2 border-b p-3" aria-label="Record category">{tabs.map(item=><Button key={item} variant={tab===item?"secondary":"ghost"} aria-pressed={tab===item} className="min-h-11" onClick={()=>setTab(item)}>{item}</Button>)}</div>
+      <div className="space-y-3 p-4">
+        {tab==="Contributions"&&contributionData&&<p className="text-xs text-muted-foreground">Showing {contributionData.rows.length} of {contributionData.count} recorded contributions. Loaded total is not a liability or payment total.</p>}
+        {!selected?<p className="text-sm text-muted-foreground">Records unavailable.</p>:selected.length===0?<p className="py-8 text-center text-sm text-muted-foreground">No records returned for this scope.</p>:null}
+        {tab==="Schemes"&&schemeRows?.map(row=><Record key={row.id} title={row.provider} subtitle={row.clients?.legal_name} status={row.status} fields={[["Reference",row.scheme_reference||"—"],["Employee rate",percent(row.contribution_employee_pct)],["Employer rate",percent(row.contribution_employer_pct)],["Staging date",row.staging_date||"—"]]}/>)}
+        {tab==="Enrolments"&&enrolmentRows?.map(row=><Record key={row.id} title={"Employee "+(row.employee_id?.slice(0,8)??"—")} subtitle={row.pension_schemes?.provider} status={row.status} fields={[["Client",row.pension_schemes?.clients?.legal_name||"—"],["Enrolment type",row.enrolment_type],["Employee rate",percent(row.employee_contribution_pct)],["Employer rate",percent(row.employer_contribution_pct)]]}/>)}
+        {tab==="Contributions"&&contributionRows?.map(row=><Record key={row.id} title={row.period} subtitle={row.pension_schemes?.provider} status={row.status} fields={[["Client",row.pension_schemes?.clients?.legal_name||"—"],["Qualifying earnings",money(row.qualifying_earnings_pence)],["Employee",money(row.employee_contribution_pence)],["Employer",money(row.employer_contribution_pence)],["Recorded total",money(row.total_contribution_pence)]]}/>)}
       </div>
-
-      <Tabs value={tab} onValueChange={setTab}>
-        <TabsList>
-          <TabsTrigger value="schemes" className="gap-1"><Building2 className="w-3.5 h-3.5" /> Schemes</TabsTrigger>
-          <TabsTrigger value="enrolments" className="gap-1"><UserCheck className="w-3.5 h-3.5" /> Enrolments</TabsTrigger>
-          <TabsTrigger value="contributions" className="gap-1"><DollarSign className="w-3.5 h-3.5" /> Contributions</TabsTrigger>
-        </TabsList>
-
-        <TabsContent value="schemes" className="space-y-4">
-          <Card>
-            <CardHeader className="flex-row items-center justify-between pb-2">
-              <CardTitle className="text-base">Pension Schemes</CardTitle>
-              <Button size="sm" variant="outline" disabled><Plus className="w-4 h-4 mr-1" /> Add Scheme</Button>
-            </CardHeader>
-            <CardContent>
-              {schemes.length === 0 ? (
-                <div className="text-center py-12 text-muted-foreground">
-                  <PiggyBank className="w-10 h-10 mx-auto mb-3 opacity-30" />
-                  <p className="font-medium">No pension schemes configured</p>
-                  <p className="text-sm mt-1">Set up a workplace pension scheme (NEST, People's Pension, etc.) for your clients</p>
-                </div>
-              ) : (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Employer</TableHead>
-                      <TableHead>Provider</TableHead>
-                      <TableHead>Scheme Ref</TableHead>
-                      <TableHead>Employee %</TableHead>
-                      <TableHead>Employer %</TableHead>
-                      <TableHead>Staging Date</TableHead>
-                      <TableHead>Status</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {schemes.map((s: any) => (
-                      <TableRow key={s.id}>
-                        <TableCell className="font-medium">{(s.clients as any)?.legal_name}</TableCell>
-                        <TableCell className="uppercase text-xs font-mono">{s.provider}</TableCell>
-                        <TableCell className="font-mono text-xs">{s.scheme_reference || "—"}</TableCell>
-                        <TableCell className="text-right">{Number(s.contribution_employee_pct)}%</TableCell>
-                        <TableCell className="text-right">{Number(s.contribution_employer_pct)}%</TableCell>
-                        <TableCell className="text-sm">{s.staging_date || "—"}</TableCell>
-                        <TableCell><Badge variant="outline" className={statusColors[s.status] || ""}>{s.status}</Badge></TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              )}
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="enrolments" className="space-y-4">
-          <Card>
-            <CardHeader className="flex-row items-center justify-between pb-2">
-              <CardTitle className="text-base">Employee Enrolments</CardTitle>
-              <Button size="sm" variant="outline" disabled><Plus className="w-4 h-4 mr-1" /> Enrol Employee</Button>
-            </CardHeader>
-            <CardContent>
-              {enrolments.length === 0 ? (
-                <div className="text-center py-12 text-muted-foreground">
-                  <Users className="w-10 h-10 mx-auto mb-3 opacity-30" />
-                  <p className="font-medium">No enrolments</p>
-                  <p className="text-sm mt-1">Employees eligible for auto-enrolment will appear here after payroll assessment</p>
-                </div>
-              ) : (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Employee</TableHead>
-                      <TableHead>Provider</TableHead>
-                      <TableHead>Employer</TableHead>
-                      <TableHead>Type</TableHead>
-                      <TableHead>Employee %</TableHead>
-                      <TableHead>Employer %</TableHead>
-                      <TableHead>Status</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {enrolments.map((e: any) => (
-                      <TableRow key={e.id}>
-                        <TableCell className="font-medium">{e.employee_id?.slice(0, 8)}…</TableCell>
-                        <TableCell className="uppercase text-xs font-mono">{(e.pension_schemes as any)?.provider}</TableCell>
-                        <TableCell className="text-sm">{(e.pension_schemes as any)?.clients?.legal_name}</TableCell>
-                        <TableCell className="capitalize">{e.enrolment_type}</TableCell>
-                        <TableCell className="text-right">{e.employee_contribution_pct != null ? `${Number(e.employee_contribution_pct)}%` : "—"}</TableCell>
-                        <TableCell className="text-right">{e.employer_contribution_pct != null ? `${Number(e.employer_contribution_pct)}%` : "—"}</TableCell>
-                        <TableCell><Badge variant="outline" className={statusColors[e.status] || ""}>{e.status}</Badge></TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              )}
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="contributions" className="space-y-4">
-          <Card>
-            <CardHeader><CardTitle className="text-base">Contribution Records</CardTitle></CardHeader>
-            <CardContent>
-              {contributions.length === 0 ? (
-                <div className="text-center py-12 text-muted-foreground">
-                  <DollarSign className="w-10 h-10 mx-auto mb-3 opacity-30" />
-                  <p className="font-medium">No contributions recorded</p>
-                  <p className="text-sm mt-1">Contributions are calculated automatically during payroll runs</p>
-                </div>
-              ) : (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Period</TableHead>
-                      <TableHead>Provider</TableHead>
-                      <TableHead>Employer</TableHead>
-                      <TableHead className="text-right">Qualifying Earnings</TableHead>
-                      <TableHead className="text-right">Employee</TableHead>
-                      <TableHead className="text-right">Employer</TableHead>
-                      <TableHead className="text-right">Total</TableHead>
-                      <TableHead>Status</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {contributions.map((c: any) => (
-                      <TableRow key={c.id}>
-                        <TableCell className="font-medium">{c.period}</TableCell>
-                        <TableCell className="uppercase text-xs font-mono">{(c.pension_schemes as any)?.provider}</TableCell>
-                        <TableCell className="text-sm">{(c.pension_schemes as any)?.clients?.legal_name}</TableCell>
-                        <TableCell className="text-right font-mono">{fmt(c.qualifying_earnings_pence)}</TableCell>
-                        <TableCell className="text-right font-mono">{fmt(c.employee_contribution_pence)}</TableCell>
-                        <TableCell className="text-right font-mono">{fmt(c.employer_contribution_pence)}</TableCell>
-                        <TableCell className="text-right font-mono font-medium">{fmt(c.total_contribution_pence)}</TableCell>
-                        <TableCell><Badge variant="outline" className={statusColors[c.status] || ""}>{c.status}</Badge></TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              )}
-            </CardContent>
-          </Card>
-        </TabsContent>
-      </Tabs>
-    </div>
-  );
+    </section>
+  </div>;
+}
+function Record({title,subtitle,status,fields}:{title:string|null;subtitle?:string|null;status:string;fields:Array<[string,string|null]>}){
+  return <article className="rounded-lg border p-4"><div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><h2 className="break-words font-semibold">{title||"Unnamed record"}</h2>{subtitle&&<p className="text-sm text-muted-foreground">{subtitle}</p>}</div><Badge variant="outline">Recorded: {status.replace(/_/g," ")}</Badge></div><dl className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">{fields.map(([label,value])=><div key={label} className="min-w-0"><dt className="text-xs text-muted-foreground">{label}</dt><dd className="mt-1 break-words text-sm tabular-nums">{value??"—"}</dd></div>)}</dl></article>;
 }
