@@ -13,10 +13,14 @@ const lessons = [
 
 export default function PracticeAcademy(){
   const nav=useWorkspaceNavigation();
+  if(nav.loading)return <p role="status">Checking workspace access…</p>;
+  if(!nav.access.staff||!nav.user?.id||!nav.tenantId)return <p role="alert">Staff workspace access required.</p>;
+  return <AcademySession key={JSON.stringify([nav.tenantId,nav.user.id,nav.access.role])} hasWorkspace={nav.hasWorkspace}/>;
+}
+
+function AcademySession({hasWorkspace}:{hasWorkspace:(path:string)=>boolean}){
   const [active,setActive]=useState<string>(lessons[0].id);
   const [answers,setAnswers]=useState<Record<string,number>>({});
-  if(nav.loading)return <p role="status">Checking workspace access…</p>;
-  if(!nav.access.staff)return <p role="alert">Staff workspace access required.</p>;
   const lesson=lessons.find(item=>item.id===active)??lessons[0];
   const completed=lessons.filter(item=>answers[item.id]===item.correct).length;
   const answered=answers[lesson.id];
@@ -34,7 +38,7 @@ export default function PracticeAcademy(){
         <div><p className="text-sm text-muted-foreground">{lesson.topic} · {lesson.duration}</p><h2 className="mt-2 text-2xl font-semibold tracking-tight">{lesson.title}</h2><p className="mt-4 leading-relaxed">{lesson.body}</p></div>
         <fieldset className="space-y-3"><legend className="mb-3 font-semibold">{lesson.question}</legend>{lesson.choices.map((choice,i)=><label key={choice} className="flex min-h-12 cursor-pointer items-center gap-3 rounded-lg border p-3"><input type="radio" name={lesson.id} checked={answered===i} onChange={()=>setAnswers(prev=>({...prev,[lesson.id]:i}))}/><span>{choice}</span></label>)}</fieldset>
         {answered!==undefined&&<p role="status" className="rounded-lg border bg-muted/40 p-4 text-sm"><strong>{answered===lesson.correct?'Correct.':'Try again.'}</strong> {lesson.feedback}</p>}
-        {nav.hasWorkspace(lesson.path)?<Button asChild><Link to={lesson.path}>Open practice workspace <ArrowRight aria-hidden="true" className="ml-2 h-4 w-4"/></Link></Button>:<p className="flex items-center gap-2 text-sm text-muted-foreground"><ShieldCheck aria-hidden="true" className="h-4 w-4"/>Workspace access depends on your role and practice entitlement.</p>}
+        {hasWorkspace(lesson.path)?<Button asChild><Link to={lesson.path}>Open practice workspace <ArrowRight aria-hidden="true" className="ml-2 h-4 w-4"/></Link></Button>:<p className="flex items-center gap-2 text-sm text-muted-foreground"><ShieldCheck aria-hidden="true" className="h-4 w-4"/>Workspace access depends on your role and practice entitlement.</p>}
       </article>
     </div>
   </div>;

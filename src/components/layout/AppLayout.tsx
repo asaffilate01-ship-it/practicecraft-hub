@@ -42,7 +42,7 @@ export function AppLayout({ children }: AppLayoutProps) {
             <main id="practice-main" tabIndex={-1} className="flex-1 min-w-0 overflow-auto px-3 pb-24 pt-4 sm:px-5 lg:p-7">
               <div className="mx-auto w-full max-w-[1540px]">{children}</div>
             </main>
-            {drawer && <MobileBottomNav />}
+            {drawer && <MobileBottomNav onMore={() => setSidebarOpen(true)} moreOpen={sidebarOpen} />}
           </div>
         </div>
       </PracticeFeaturesProvider>
