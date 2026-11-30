@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
-import { useAuth } from "@/contexts/AuthContext";
+import { useWorkspaceNavigation } from "@/hooks/useWorkspaceNavigation";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useClientContext } from "@/contexts/ClientContext";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -20,6 +20,7 @@ import { toast } from "sonner";
 import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
 import { useNavigate } from "react-router-dom";
 import { accountsWorkspaceLink } from "@/lib/bookkeepingHandoff";
+import { buildCt600Period } from "@/lib/ct600Preparation";
 
 const statusConfig: Record<string, { label: string; variant: "default" | "secondary" | "outline" | "destructive"; icon: typeof Clock }> = {
   not_started: { label: "Not Started", variant: "outline", icon: Clock },
@@ -31,9 +32,10 @@ const statusConfig: Record<string, { label: string; variant: "default" | "second
 };
 
 export default function CorporationTax() {
-  const { tenantId, can, loading, userKind } = usePermissions();
-  const { user } = useAuth();
-  const allowed = !!tenantId && !!user && !loading && userKind === "staff" && can("accounts", "view");
+  const { can } = usePermissions();
+  const nav = useWorkspaceNavigation();
+  const { tenantId, user, loading } = nav;
+  const allowed = !!tenantId && !!user && !loading && nav.hasWorkspace("/corporation-tax");
   const canEdit = allowed && can("accounts", "prepare");
   const { selectedClientId } = useClientContext();
   const navigate = useNavigate();
@@ -44,59 +46,63 @@ export default function CorporationTax() {
   const [newPeriodClientId, setNewPeriodClientId] = useState("");
   const [newPeriodStandard, setNewPeriodStandard] = useState("FRS 102 1A");
 
-  const { data: periods = [], isLoading, isError, refetch } = useQuery({
-    queryKey: ["ct-periods", tenantId, user?.id, selectedClientId, allowed],
+  useEffect(() => { setShowNewPeriod(false); setNewPeriodClientId(selectedClientId || ""); setNewPeriodStart(""); setNewPeriodEnd(""); setNewPeriodStandard("FRS 102 1A"); }, [tenantId, user?.id, selectedClientId, nav.access.role]);
+
+  const { data: periodData, isLoading, isError, refetch } = useQuery({
+    queryKey: ["ct-periods", tenantId, user?.id, nav.access.role, selectedClientId, allowed],
     queryFn: async () => {
       let q = supabase
         .from("accounts_periods")
-        .select("*, clients(legal_name, company_number, utr)")
+        .select("id,client_id,period_start,period_end,filing_deadline,status,ct600_status,updated_at,clients!inner(legal_name,company_number)", { count: "exact" })
+        .eq("clients.entity_type", "ltd")
+        .eq("clients.tenant_id", tenantId!)
         .eq("tenant_id", tenantId!)
         .in("period_type", ["ct600", "annual"])
         .order("filing_deadline", { ascending: true });
       if (selectedClientId) q = q.eq("client_id", selectedClientId);
-      const { data, error } = await q.limit(200);
+      const { data, error, count } = await q.limit(200);
       if (error) throw error;
-      return data ?? [];
+      if (!data || count == null) throw new Error("Period coverage unavailable");
+      return { rows: data, count };
     },
     enabled: allowed,
   });
 
-  const { data: clients = [] } = useQuery({
-    queryKey: ["clients-ltd", tenantId, user?.id, allowed],
+  const periods = !isError ? periodData?.rows ?? [] : [];
+  const { data: clients = [], isError: clientsError, isSuccess: clientsReady } = useQuery({
+    queryKey: ["clients-ltd", tenantId, user?.id, nav.access.role, selectedClientId, canEdit],
     queryFn: async () => {
-      const { data, error } = await supabase.from("clients").select("id, legal_name, company_number").eq("tenant_id", tenantId!).eq("status", "active").eq("entity_type", "ltd").order("legal_name");
-      if (error) throw error;
-      return data ?? [];
+      let q = supabase.from("clients").select("id, legal_name, company_number", {count:"exact"}).eq("tenant_id", tenantId!).eq("status", "active").eq("entity_type", "ltd");
+      if (selectedClientId) q=q.eq("id",selectedClientId);
+      const {data,error,count}=await q.order("legal_name");
+      if(error)throw error;
+      if(!data||count!==data.length)throw new Error("Company options incomplete. Select a client first.");
+      return data;
     },
-    enabled: allowed,
+    enabled: canEdit,
   });
-
   const createPeriod = useMutation({
     mutationFn: async () => {
-      if (!canEdit || !clients.some(client => client.id === newPeriodClientId) || (selectedClientId && selectedClientId !== newPeriodClientId)) throw new Error("Choose an authorised company in the current workspace");
-      const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
-      if (!validDate(newPeriodStart) || !validDate(newPeriodEnd) || newPeriodStart > newPeriodEnd) throw new Error("Enter a valid accounting period");
-      const { error } = await supabase.from("accounts_periods").insert({
-        tenant_id: tenantId!,
-        client_id: newPeriodClientId,
-        period_start: newPeriodStart,
-        period_end: newPeriodEnd,
-        period_type: "ct600",
-        accounts_standard: newPeriodStandard,
-        filing_deadline: null,
-        status: "not_started",
-        ct600_status: "not_started",
-      });
+      if (!canEdit || !tenantId || clientsError || !clientsReady || !clients.some(client => client.id === newPeriodClientId) || (selectedClientId && selectedClientId !== newPeriodClientId)) throw new Error("Choose an authorised company in the current workspace");
+      const payload=buildCt600Period({tenantId,clientId:newPeriodClientId,start:newPeriodStart,end:newPeriodEnd,standard:newPeriodStandard});
+      const { data: existing, error: lookupError } = await supabase.from("accounts_periods").select("id").eq("tenant_id",tenantId).eq("client_id",newPeriodClientId).in("period_type",["ct600","annual"]).eq("period_start",newPeriodStart).eq("period_end",newPeriodEnd).limit(1);
+      if(lookupError)throw new Error("Could not verify existing accounting periods. Retry after checking records.");
+      if(existing?.length)throw new Error("An accounting period with these dates already exists. Open the existing period.");
+      const { error } = await supabase.from("accounts_periods").insert(payload);
       if (error) throw error;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["ct-periods"] });
+      void queryClient.invalidateQueries({ queryKey: ["ct-periods"] });
+      void queryClient.invalidateQueries({ queryKey: ["accounts-periods"] });
+      void queryClient.invalidateQueries({ queryKey: ["practice-operations"] });
       setShowNewPeriod(false);
-      toast.success("CT600 period created");
+      setNewPeriodStart("");setNewPeriodEnd("");
+      toast.success("CT600 preparation period created");
     },
-    onError: (err: any) => toast.error(err.message),
+    onError: (err: Error) => toast.error(err.message),
   });
 
+  if (!allowed) return <p role="status">{loading ? "Checking corporation tax access…" : "Corporation tax workspace unavailable."}</p>;
   const inProgress = periods.filter((p: any) => p.ct600_status === "in_progress").length;
   const awaitingFiling = periods.filter((p: any) => p.ct600_status === "approved").length;
   const filed = periods.filter((p: any) => p.ct600_status === "submitted").length;
@@ -104,16 +110,18 @@ export default function CorporationTax() {
 
   return (
     <div className="space-y-6">
-      <WorkspacePageHeader eyebrow="Company tax" title="Corporation Tax" description="CT600 preparation, tax computation, review, iXBRL package and filing evidence." actions={<Button className="gap-1.5" disabled={!canEdit} onClick={() => setShowNewPeriod(true)}>
+      <WorkspacePageHeader eyebrow="Company tax" title="Corporation Tax" description="CT600 preparation, tax computation, review, iXBRL package and filing evidence." actions={<Button className="gap-1.5" disabled={!canEdit || !clientsReady || clientsError} onClick={() => setShowNewPeriod(true)}>
           <Plus className="w-4 h-4" /> New CT600 Period
         </Button>} />
 
       <Card className="border-warning/30 bg-warning/5"><CardContent className="flex items-start gap-2 pt-4 text-sm"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" /><p>Preparation only: TaxLounge does not yet generate or file a valid CT600 with accounts and computation iXBRL. Any existing “filed” status is a legacy workflow record and must be checked against an HMRC receipt.</p></CardContent></Card>
 
       {isError && <div role="alert" className="rounded-xl border border-destructive/40 p-4 text-sm">Corporation Tax data unavailable. <Button variant="outline" onClick={() => void refetch()}>Retry</Button></div>}
-      <p className="text-sm text-muted-foreground">Tax liability is not calculated in this overview. Counts cover up to 200 loaded periods; confirm statutory deadlines independently.</p>
+      <p className="text-sm text-muted-foreground">Tax liability is not calculated in this overview. Counts cover loaded periods only; confirm statutory deadlines independently.</p>
+      {periodData && !isError && <p role="status" className="text-sm text-muted-foreground">Showing {periods.length} of {periodData.count} recorded company periods.</p>}
+      {canEdit && clientsError && <p role="alert" className="text-destructive text-sm">Company selection unavailable. Select a client or reload before creating a period.</p>}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <KPICard title="Total Periods" value={count(periods.length)} change="Loaded periods" changeType="neutral" icon={FileText} iconColor="bg-muted" />
+        <KPICard title="Loaded Periods" value={count(periods.length)} change="Loaded periods" changeType="neutral" icon={FileText} iconColor="bg-muted" />
         <KPICard title="In Progress" value={count(inProgress)} change="Being prepared" changeType={inProgress > 0 ? "negative" : "positive"} icon={Calculator} iconColor="bg-warning/10" />
         <KPICard title="Awaiting Filing" value={count(awaitingFiling)} change="Internal approval; filing not verified" changeType="neutral" icon={Send} iconColor="bg-[hsl(var(--info))]/10" />
         <KPICard title="Legacy filed status" value={count(filed)} change="Verify against HMRC receipt" changeType="neutral" icon={CheckCircle2} iconColor="bg-[hsl(var(--success))]/10" />
@@ -218,7 +226,7 @@ export default function CorporationTax() {
                         <TableCell>{p.period_start} — {p.period_end}</TableCell>
                         <TableCell>{p.updated_at?.slice(0, 10)}</TableCell>
                         <TableCell>
-                          <Badge variant="default" className="gap-1">
+                          <Badge variant="outline" className="gap-1">
                             <CheckCircle2 className="w-3 h-3" /> Unverified
                           </Badge>
                         </TableCell>
@@ -279,7 +287,7 @@ export default function CorporationTax() {
                 </SelectContent>
               </Select>
             </div>
-            <Button className="w-full" onClick={() => createPeriod.mutate()} disabled={!canEdit || createPeriod.isPending || !newPeriodClientId || !newPeriodStart || !newPeriodEnd}>
+            <Button className="w-full" onClick={() => createPeriod.mutate()} disabled={!canEdit || !clientsReady || clientsError || createPeriod.isPending || !newPeriodClientId || !newPeriodStart || !newPeriodEnd}>
               Create Period
             </Button>
           </div>
