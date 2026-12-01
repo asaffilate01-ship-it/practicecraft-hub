@@ -41,3 +41,12 @@ export function billingSummary(rows:readonly InvoiceBalance[],today:string){
   if(!Object.values(result).every(Number.isSafeInteger))throw new Error("Billing totals exceed supported precision");
   return result;
 }
+
+/** Prepare a template only; activating a recurring schedule is a separate release gate. */
+export function buildRecurringTemplate(input:{tenantId:string;clientId:string;description:string;amount:string;vatRate:string;frequency:string;startDate:string}){
+  if(!input.tenantId||!input.clientId)throw new Error("Choose an authorised practice and client");
+  if(!["monthly","quarterly","annually"].includes(input.frequency))throw new Error("Choose a supported frequency");
+  if(!validAccountingDate(input.startDate))throw new Error("Enter a valid first issue date");
+  const line=calculateBillingLine({description:input.description,quantity:"1",unit_price:input.amount,vat_rate:input.vatRate});
+  return {tenant_id:input.tenantId,client_id:input.clientId,description:line.description,frequency:input.frequency,net_amount_pence:line.netPence,vat_rate:line.vat_rate,total_pence:line.netPence+line.vatPence,next_issue_date:input.startDate,is_active:false};
+}
