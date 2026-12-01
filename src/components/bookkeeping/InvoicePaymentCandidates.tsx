@@ -17,8 +17,8 @@ export function InvoicePaymentCandidates({invoiceId}:{invoiceId:string}){
     queryFn:async()=>{
       const invoice=await supabase.from("journal_entries").select("id,reference,entry_date,is_posted").eq("tenant_id",tenantId!).eq("client_id",selectedClientId!).eq("id",invoiceId).single();
       if(invoice.error||!invoice.data)throw new Error("Invoice unavailable");
-      const lines=await supabase.from("journal_lines").select("debit,credit,chart_of_accounts!inner(code,account_type)",{count:"exact"}).eq("journal_entry_id",invoiceId).eq("chart_of_accounts.tenant_id",tenantId!);
-      if(lines.error||!lines.data||lines.count!==lines.data.length)throw new Error("Complete invoice lines unavailable");
+      const lines=await supabase.from("journal_lines").select("debit,credit,chart_of_accounts(code,account_type,tenant_id)",{count:"exact"}).eq("journal_entry_id",invoiceId);
+      if(lines.error||!lines.data||lines.count!==lines.data.length||lines.data.some(l=>l.chart_of_accounts?.tenant_id!==tenantId))throw new Error("Complete invoice lines unavailable");
       const target=invoicePaymentTarget(invoice.data,lines.data);
       const result=await supabase.from("bank_transactions").select("id,transaction_date,description,reference,amount_pence,categorisation_status,bank_connections!bank_transactions_bank_connection_id_fkey!inner(account_name)",{count:"exact"}).eq("tenant_id",tenantId!).eq("client_id",selectedClientId!).eq("bank_connections.tenant_id",tenantId!).eq("bank_connections.client_id",selectedClientId!).eq("bank_connections.currency","GBP").eq("amount_pence",target.amountPence).gte("transaction_date",target.from).lte("transaction_date",target.to).order("transaction_date").limit(100);
       if(result.error||!result.data||result.count==null)throw new Error("Candidate search unavailable");
