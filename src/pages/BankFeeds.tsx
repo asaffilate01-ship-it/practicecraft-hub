@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
-import { useAuth } from "@/contexts/AuthContext";
+import { useWorkspaceNavigation } from "@/hooks/useWorkspaceNavigation";
+import { buildManualBankAmount, requireReviewCategory } from "@/lib/bankReview";
+import { londonAccountingDate } from "@/lib/bookkeepingHandoff";
 import { useClientContext } from "@/contexts/ClientContext";
 import { BankOAuthPilot } from "@/components/bank/BankOAuthPilot";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -15,7 +17,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Landmark, Plus, ArrowUpRight, ArrowDownLeft, CheckCircle2, Tag, Sparkles, Upload } from "lucide-react";
+import { Landmark, Plus, ArrowUpRight, ArrowDownLeft, Tag, Sparkles, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { parseBankCsv } from "@/lib/bankCsv";
 
@@ -35,10 +37,12 @@ const catStatusColors: Record<string, string> = {
 
 export default function BankFeeds() {
   const queryClient = useQueryClient();
-  const { user } = useAuth();
+  const nav = useWorkspaceNavigation();
+  const { user, tenantId } = nav;
+  const allowed = !!user && !!tenantId && !nav.loading && nav.hasWorkspace("/bank-feeds");
   const { selectedClientId, selectedClientName } = useClientContext();
-  const { tenantId, can } = usePermissions();
-  const canEditLedger = can("ledger", "edit");
+  const { can } = usePermissions();
+  const mayEditLedger = allowed && can("ledger", "edit");
   const [showAddConnection, setShowAddConnection] = useState(false);
   const [showAddTxn, setShowAddTxn] = useState(false);
   const [showCsvImport, setShowCsvImport] = useState(false);
@@ -48,12 +52,14 @@ export default function BankFeeds() {
   const [selectedConnection, setSelectedConnection] = useState<string>("all");
   const [catFilter, setCatFilter] = useState<string>("all");
   const [connForm, setConnForm] = useState({ client_id: "", account_name: "", account_number_masked: "", sort_code: "", provider: "manual", ledger_account_id: "" });
-  const [txnForm, setTxnForm] = useState({ bank_connection_id: "", transaction_date: new Date().toISOString().split("T")[0], description: "", amount: "", reference: "", transaction_type: "debit" });
+  const [txnForm, setTxnForm] = useState({ bank_connection_id: "", transaction_date: londonAccountingDate(), description: "", amount: "", reference: "", transaction_type: "debit" });
 
   // Use the authenticated staff membership's tenant, not user-editable profile metadata.
   const profile = tenantId ? { tenant_id: tenantId } : null;
   useEffect(() => {
     setSelectedConnection("all");
+    setCatFilter("all");
+    setTxnForm({ bank_connection_id: "", transaction_date: londonAccountingDate(), description: "", amount: "", reference: "", transaction_type: "debit" });
     setCsvConnectionId("");
     setCsvFile(null);
     setShowAddConnection(false);
@@ -61,10 +67,10 @@ export default function BankFeeds() {
     setShowCsvImport(false);
     setShowPostConfirmation(false);
     setConnForm({ client_id: selectedClientId ?? "", account_name: "", account_number_masked: "", sort_code: "", provider: "manual", ledger_account_id: "" });
-  }, [tenantId, selectedClientId]);
+  }, [tenantId, user?.id, nav.access.role, selectedClientId, mayEditLedger]);
 
-  const { data: clients = [], isError: clientsError } = useQuery({
-    queryKey: ["clients-list", tenantId, user?.id, selectedClientId],
+  const { data: clients = [], isError: clientsError, isSuccess: clientsReady } = useQuery({
+    queryKey: ["clients-list", tenantId, user?.id, nav.access.role, allowed, selectedClientId],
     queryFn: async () => {
       let request = supabase.from("clients").select("id, legal_name").eq("tenant_id", tenantId!).order("legal_name");
       if (selectedClientId) request = request.eq("id", selectedClientId);
@@ -72,11 +78,11 @@ export default function BankFeeds() {
       if (error) throw error;
       return data;
     },
-    enabled: !!profile?.tenant_id,
+    enabled: allowed,
   });
 
   const { data: connections = [], isLoading: loadingConns, isError: connectionsError } = useQuery({
-    queryKey: ["bank_connections", tenantId, user?.id, selectedClientId],
+    queryKey: ["bank_connections", tenantId, user?.id, nav.access.role, allowed, selectedClientId],
     queryFn: async () => {
       let q = supabase
         .from("bank_connections")
@@ -88,11 +94,11 @@ export default function BankFeeds() {
       if (error) throw error;
       return data;
     },
-    enabled: !!profile?.tenant_id,
+    enabled: allowed,
   });
 
   const { data: transactions = [], isLoading: loadingTxns, isError: transactionsError } = useQuery({
-    queryKey: ["bank_transactions", tenantId, user?.id, selectedClientId, selectedConnection, catFilter],
+    queryKey: ["bank_transactions", tenantId, user?.id, nav.access.role, allowed, selectedClientId, selectedConnection, catFilter],
     queryFn: async () => {
       let query = supabase
         .from("bank_transactions")
@@ -109,24 +115,25 @@ export default function BankFeeds() {
       if (error) throw error;
       return data;
     },
-    enabled: !!profile?.tenant_id,
+    enabled: allowed,
   });
 
-  const { data: accounts = [], isError: accountsError } = useQuery({
-    queryKey: ["chart_of_accounts", tenantId, user?.id],
+  const { data: accounts = [], isError: accountsError, isSuccess: accountsReady } = useQuery({
+    queryKey: ["chart_of_accounts", tenantId, user?.id, nav.access.role, allowed],
     queryFn: async () => {
-      const { data, error } = await supabase.from("chart_of_accounts").select("id, code, name").eq("tenant_id", tenantId!).order("code");
+      const { data, error } = await supabase.from("chart_of_accounts").select("id, code, name, is_active, account_type").eq("tenant_id", tenantId!).order("code");
       if (error) throw error;
       return data;
     },
-    enabled: !!profile?.tenant_id,
+    enabled: allowed,
   });
 
+  const canEditLedger = mayEditLedger && clientsReady && accountsReady && !clientsError && !connectionsError && !transactionsError && !accountsError && !loadingConns && !loadingTxns;
   const addConnection = useMutation({
     mutationFn: async () => {
       if (!profile?.tenant_id || !canEditLedger) throw new Error("Bank account editing is not authorised");
       if (!clients.some((c: any) => c.id === connForm.client_id) || (selectedClientId && connForm.client_id !== selectedClientId)) throw new Error("Select a client in this practice");
-      if (!accounts.some((a: any) => a.id === connForm.ledger_account_id && a.code.startsWith("10"))) throw new Error("Select a valid bank/cash ledger account");
+      if (!accounts.some((a: any) => a.id === connForm.ledger_account_id && a.is_active && a.account_type === "asset" && a.code.startsWith("10"))) throw new Error("Select a valid bank/cash ledger account");
       if (!connForm.account_name.trim()) throw new Error("Bank account name is required");
       const { error } = await supabase.from("bank_connections").insert({
         tenant_id: profile.tenant_id,
@@ -152,8 +159,7 @@ export default function BankFeeds() {
     mutationFn: async () => {
       if (!profile?.tenant_id || !canEditLedger) throw new Error("Adding bank transactions is not authorised");
       const conn = requireManualBankConnection(connections.find((c: any) => c.id === txnForm.bank_connection_id), profile.tenant_id, selectedClientId);
-      const amountPence = Math.round(parseFloat(txnForm.amount) * 100);
-      if (!Number.isSafeInteger(amountPence) || amountPence === 0) throw new Error("Enter a valid amount");
+      const amountPence = buildManualBankAmount(txnForm.amount, txnForm.transaction_type, txnForm.transaction_date);
       if (!txnForm.description.trim()) throw new Error("Enter a description");
 
       const { error } = await supabase.from("bank_transactions").insert({
@@ -162,7 +168,7 @@ export default function BankFeeds() {
         bank_connection_id: txnForm.bank_connection_id,
         transaction_date: txnForm.transaction_date,
         description: txnForm.description.trim(),
-        amount_pence: txnForm.transaction_type === "debit" ? -Math.abs(amountPence) : Math.abs(amountPence),
+        amount_pence: amountPence,
         reference: txnForm.reference.trim() || null,
         transaction_type: txnForm.transaction_type,
       });
@@ -171,7 +177,7 @@ export default function BankFeeds() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["bank_transactions"] });
       setShowAddTxn(false);
-      setTxnForm({ bank_connection_id: "", transaction_date: new Date().toISOString().split("T")[0], description: "", amount: "", reference: "", transaction_type: "debit" });
+      setTxnForm({ bank_connection_id: "", transaction_date: londonAccountingDate(), description: "", amount: "", reference: "", transaction_type: "debit" });
       toast.success("Transaction added");
     },
     onError: (e: any) => toast.error(e.message),
@@ -219,12 +225,17 @@ export default function BankFeeds() {
     mutationFn: async ({ txnId, accountId }: { txnId: string; accountId: string }) => {
       if (!canEditLedger || !tenantId) throw new Error("Categorisation is not authorised");
       const txn = transactions.find((t: any) => t.id === txnId && t.tenant_id === tenantId && (!selectedClientId || t.client_id === selectedClientId));
-      if (!txn || txn.categorisation_status !== "uncategorised") throw new Error("Transaction is unavailable; refresh to review");
-      if (!accounts.some((a: any) => a.id === accountId)) throw new Error("Choose a ledger account in this practice");
-      const { data, error } = await supabase.from("bank_transactions").update({
+      if (!txn || !["uncategorised","suggested"].includes(txn.categorisation_status)) throw new Error("Transaction is unavailable; refresh to review");
+      requireConsistentBankTransaction(txn, connections, tenantId, selectedClientId);
+      const conn = requireManualBankConnection(connections.find(c=>c.id===txn.bank_connection_id), tenantId, selectedClientId);
+      requireReviewCategory(accountId, conn.ledger_account_id, accounts);
+      if (txn.categorisation_status === "suggested" && !txn.suggested_account_id) throw new Error("Suggestion changed; refresh to review");
+      let request = supabase.from("bank_transactions").update({
         confirmed_account_id: accountId,
         categorisation_status: "confirmed",
-      }).eq("id", txnId).eq("tenant_id", tenantId).eq("client_id", txn.client_id).eq("categorisation_status", "uncategorised").select("id");
+      }).eq("id", txnId).eq("tenant_id", tenantId).eq("client_id", txn.client_id).eq("categorisation_status", txn.categorisation_status).eq("amount_pence",txn.amount_pence).eq("bank_connection_id",txn.bank_connection_id).eq("updated_at",txn.updated_at);
+      if(txn.categorisation_status==="suggested")request=request.eq("suggested_account_id",txn.suggested_account_id!);
+      const {data,error}=await request.select("id");
       if (error) throw error;
       if (data?.length !== 1) throw new Error("Transaction changed; refresh and review before retrying");
     },
@@ -241,7 +252,6 @@ export default function BankFeeds() {
   };
 
   const uncategorisedCount = transactions.filter((t: any) => t.categorisation_status === "uncategorised").length;
-  const suggestedCount = transactions.filter((t: any) => t.categorisation_status === "suggested").length;
   const uncategorisedIds = transactions.filter((t: any) => t.categorisation_status === "uncategorised").map((t: any) => t.id);
 
   const aiCategorise = useMutation({
@@ -261,31 +271,6 @@ export default function BankFeeds() {
     onError: (e: any) => toast.error(e.message),
   });
 
-  // Bulk confirm all suggested → confirmed
-  const bulkConfirm = useMutation({
-    mutationFn: async () => {
-      if (!canEditLedger || !tenantId) throw new Error("Bulk categorisation is not authorised");
-      const suggested = transactions.filter((t: any) => t.tenant_id === tenantId && (!selectedClientId || t.client_id === selectedClientId) && t.categorisation_status === "suggested" && t.suggested_account_id);
-      if (!suggested.length) throw new Error("No suggested transactions to confirm");
-      let confirmed = 0;
-      for (const t of suggested) {
-        const { data, error } = await supabase.from("bank_transactions").update({
-          confirmed_account_id: t.suggested_account_id,
-          categorisation_status: "confirmed",
-        }).eq("id", t.id).eq("tenant_id", tenantId).eq("client_id", t.client_id).eq("categorisation_status", "suggested").select("id");
-        if (error) throw new Error(`Stopped after ${confirmed} confirmed transactions. Refresh before retrying.`);
-        confirmed += data?.length ?? 0;
-      }
-      if (confirmed !== suggested.length) throw new Error(`${confirmed} of ${suggested.length} transactions confirmed; refresh to reconcile.`);
-      return confirmed;
-    },
-    onSuccess: (count) => {
-      queryClient.invalidateQueries({ queryKey: ["bank_transactions"] });
-      toast.success(`${count} transactions confirmed`);
-    },
-    onError: (e: any) => toast.error(e.message),
-  });
-
   // Post confirmed transactions to ledger
   const postToLedger = useMutation({
     mutationFn: async () => {
@@ -295,31 +280,29 @@ export default function BankFeeds() {
       // Validate every row and bank/client binding before performing any irreversible RPC.
       for (const transaction of confirmed) {
         requireConsistentBankTransaction(transaction, connections, profile.tenant_id, selectedClientId);
-        if (!transaction.bank_connection?.ledger_account_id ||
-            !accounts.some((account: any) => account.id === transaction.bank_connection.ledger_account_id)) {
-          throw new Error("A confirmed transaction has no valid bank/cash ledger mapping in this practice");
-        }
-        if (!accounts.some((account: any) => account.id === transaction.confirmed_account_id)) {
-          throw new Error("A confirmed transaction has an unavailable ledger category");
-        }
+        const conn = requireManualBankConnection(connections.find(c=>c.id===transaction.bank_connection_id), profile.tenant_id, selectedClientId);
+        if (conn.ledger_account_id !== transaction.bank_connection?.ledger_account_id) throw new Error("Bank mapping changed; refresh before posting");
+        requireReviewCategory(transaction.confirmed_account_id!, conn.ledger_account_id, accounts);
       }
       let posted = 0;
       for (const t of confirmed as any[]) {
         const { error } = await supabase.rpc("post_bank_transaction", { p_transaction_id: t.id });
-        if (error) throw error;
+        if (error) throw new Error(`Posting stopped after ${posted} confirmed requests. Refresh and inspect the ledger before retrying.`);
         posted += 1;
       }
       return posted;
     },
     onSuccess: (count) => {
       queryClient.invalidateQueries({ queryKey: ["bank_transactions"] });
+      void queryClient.invalidateQueries({ queryKey: ["journal_entries"] });
       toast.success(`${count} posting requests completed. Check refreshed transaction statuses and the ledger.`);
     },
-    onError: (e: any) => toast.error(e.message),
+    onError: (e: Error) => { void queryClient.invalidateQueries({ queryKey: ["bank_transactions"] }); void queryClient.invalidateQueries({ queryKey: ["journal_entries"] }); toast.error(e.message); },
   });
 
   const confirmedCount = transactions.filter((t: any) => t.categorisation_status === "confirmed").length;
 
+  if (!allowed) return <p role="status">{nav.loading ? "Checking bank workspace access…" : "Bank workspace unavailable."}</p>;
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
@@ -332,11 +315,6 @@ export default function BankFeeds() {
           {uncategorisedCount > 0 && (
             <Button variant="outline" className="gap-2" onClick={() => aiCategorise.mutate()} disabled={aiCategorise.isPending || !canEditLedger}>
               <Sparkles className="w-4 h-4" /> {aiCategorise.isPending ? "Categorising…" : `AI Categorise (${uncategorisedCount})`}
-            </Button>
-          )}
-          {suggestedCount > 0 && (
-            <Button variant="outline" className="gap-2" onClick={() => bulkConfirm.mutate()} disabled={bulkConfirm.isPending || !canEditLedger}>
-              <CheckCircle2 className="w-4 h-4" /> Confirm All ({suggestedCount})
             </Button>
           )}
           {confirmedCount > 0 && (
@@ -360,6 +338,7 @@ export default function BankFeeds() {
         Live Open Banking is not connected. Use a manual bank account and statement CSV import while secure provider consent is being developed.
       </div>
       <BankOAuthPilot selectedClientId={selectedClientId} />
+      <p className="text-sm text-muted-foreground">Review each suggested category individually before confirming it. Confirmation is not ledger posting or statement reconciliation.</p>
       {(clientsError || connectionsError || transactionsError || accountsError) && (
         <div role="alert" className="rounded-xl border border-destructive/50 bg-destructive/5 p-4 text-sm text-destructive">
           Some bank records could not be loaded. Counts and available actions may be incomplete. Refresh before making changes.
@@ -369,26 +348,26 @@ export default function BankFeeds() {
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Card className="workspace-panel">
           <CardContent className="pt-6">
-            <div className="text-2xl font-bold">{connections.length}</div>
+            <div className="text-2xl font-bold">{connectionsError||loadingConns?"—":connections.length}</div>
             <p className="text-sm text-muted-foreground">Bank Accounts</p>
           </CardContent>
         </Card>
         <Card className="workspace-panel">
           <CardContent className="pt-6">
-            <div className="text-2xl font-bold">{transactions.length}</div>
+            <div className="text-2xl font-bold">{transactionsError||loadingTxns?"—":transactions.length}</div>
             <p className="text-sm text-muted-foreground">Transactions shown (up to 200)</p>
           </CardContent>
         </Card>
         <Card className="workspace-panel">
           <CardContent className="pt-6">
-            <div className="text-2xl font-bold text-warning">{uncategorisedCount}</div>
+            <div className="text-2xl font-bold text-warning">{transactionsError||loadingTxns?"—":uncategorisedCount}</div>
             <p className="text-sm text-muted-foreground">Uncategorised</p>
           </CardContent>
         </Card>
         <Card className="workspace-panel">
           <CardContent className="pt-6">
             <div className="text-2xl font-bold text-success">
-              {transactions.filter((t: any) => t.categorisation_status === "posted").length}
+              {transactionsError||loadingTxns?"—":transactions.filter((t: any) => t.categorisation_status === "posted").length}
             </div>
             <p className="text-sm text-muted-foreground">Posted</p>
           </CardContent>
@@ -426,7 +405,7 @@ export default function BankFeeds() {
 
           <Card className="workspace-panel overflow-hidden">
             <CardContent className="overflow-x-auto pt-6">
-              {loadingTxns ? (
+              {transactionsError ? <p role="alert">Transactions unavailable. Refresh before reviewing.</p> : loadingTxns ? (
                 <p className="text-center text-muted-foreground py-8">Loading…</p>
               ) : transactions.length === 0 ? (
                 <p className="text-center text-muted-foreground py-8">No transactions yet. Add a bank account and import transactions.</p>
@@ -474,13 +453,13 @@ export default function BankFeeds() {
                           </Badge>
                         </TableCell>
                         <TableCell>
-                          {t.categorisation_status === "uncategorised" && (
+                          {canEditLedger && !categoriseTxn.isPending && ["uncategorised","suggested"].includes(t.categorisation_status) && (
                             <Select onValueChange={(accId) => categoriseTxn.mutate({ txnId: t.id, accountId: accId })}>
-                              <SelectTrigger className="h-7 w-7 p-0 border-0">
-                                <Tag className="w-3.5 h-3.5" />
+                              <SelectTrigger aria-label={"Review category for "+t.description} className="min-h-11 w-36">
+                                <Tag className="w-3.5 h-3.5" /> <span>Review</span>
                               </SelectTrigger>
                               <SelectContent>
-                                {accounts.map((a: any) => (
+                                {accounts.filter(a=>a.is_active&&a.id!==t.bank_connection?.ledger_account_id).map((a: any) => (
                                   <SelectItem key={a.id} value={a.id}>{a.code} - {a.name}</SelectItem>
                                 ))}
                               </SelectContent>
@@ -499,7 +478,7 @@ export default function BankFeeds() {
         <TabsContent value="accounts" className="mt-4 space-y-4">
           <Card className="workspace-panel">
             <CardContent className="pt-6">
-              {loadingConns ? (
+              {connectionsError ? <p role="alert">Bank accounts unavailable.</p> : loadingConns ? (
                 <p className="text-center text-muted-foreground py-8">Loading…</p>
               ) : connections.length === 0 ? (
                 <p className="text-center text-muted-foreground py-8">No bank accounts connected yet.</p>
@@ -597,7 +576,7 @@ export default function BankFeeds() {
               <Select value={connForm.ledger_account_id} onValueChange={(v) => setConnForm({ ...connForm, ledger_account_id: v })}>
                 <SelectTrigger><SelectValue placeholder="Choose the balancing ledger account" /></SelectTrigger>
                 <SelectContent>
-                  {accounts.filter((account: any) => account.code.startsWith("10")).map((account: any) => (
+                  {accounts.filter((account: any) => account.is_active && account.account_type === "asset" && account.code.startsWith("10")).map((account: any) => (
                     <SelectItem key={account.id} value={account.id}>{account.code} - {account.name}</SelectItem>
                   ))}
                 </SelectContent>
