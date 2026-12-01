@@ -84,7 +84,7 @@ async function authenticate(req: Request, admin: ReturnType<typeof createClient>
     admin.from("profiles").select("tenant_id").eq("id", userId).maybeSingle(),
     admin
       .from("portal_users")
-      .select("tenant_id,client_id")
+      .select("tenant_id,client_id,portal_role")
       .eq("user_id", userId)
       .eq("status", "active")
       .maybeSingle(),
@@ -106,13 +106,12 @@ async function authenticate(req: Request, admin: ReturnType<typeof createClient>
       .select("role")
       .eq("user_id", userId)
       .eq("tenant_id", tenantId)
-      .limit(1)
       .maybeSingle();
     if (roleError) throw new ResponseError(403, "Staff membership unavailable");
     staffRole = role?.role && Object.hasOwn(roleNames,role.role) ? role.role : null;
   }
 
-  if (!staffRole && !portalUser?.client_id) throw new ResponseError(403, "Active billing identity required");
+  if (!staffRole && (!portalUser?.client_id || !["client_admin","client_user"].includes(portalUser.portal_role))) throw new ResponseError(403, "Active client billing identity required");
   return {
     userId,
     tenantId,
@@ -124,16 +123,18 @@ async function authenticate(req: Request, admin: ReturnType<typeof createClient>
 async function loadInvoice(admin: ReturnType<typeof createClient>, caller: Caller, invoiceId: string) {
   const { data: invoice, error } = await admin
     .from("invoices")
-    .select("id,tenant_id,client_id,invoice_number,total,amount_paid,status,stripe_session_id,stripe_payment_intent_id,clients(legal_name,email,tenant_id)")
+    .select("id,tenant_id,client_id,invoice_number,total,amount_paid,status,stripe_session_id,stripe_payment_intent_id")
     .eq("id", invoiceId)
     .eq("tenant_id", caller.tenantId)
     .maybeSingle();
   if (error || !invoice) throw new ResponseError(404, "Invoice not found");
-  if (!invoice.client_id || invoice.clients?.tenant_id !== caller.tenantId) throw new ResponseError(403, "Invoice client unavailable");
+  if (!invoice.client_id) throw new ResponseError(403, "Invoice client unavailable");
+  const {data:client,error:clientError}=await admin.from("clients").select("email").eq("id",invoice.client_id).eq("tenant_id",caller.tenantId).maybeSingle();
+  if(clientError||!client)throw new ResponseError(403,"Invoice client unavailable");
   if (caller.portalClientId && invoice.client_id !== caller.portalClientId) {
     throw new ResponseError(403, "Invoice access denied");
   }
-  return invoice;
+  return {...invoice,client_email:client.email};
 }
 
 function requireStaff(caller: Caller): void {
@@ -232,7 +233,7 @@ Deno.serve(async (req: Request) => {
       }
 
       const session = await stripe.checkout.sessions.create({
-        customer_email: invoice.clients?.email || undefined,
+        customer_email: invoice.client_email || undefined,
         mode: "payment",
         line_items: [{
           price_data: {
