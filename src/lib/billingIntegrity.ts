@@ -1,0 +1,39 @@
+import { parsePence } from "./quickEntry";
+import { validAccountingDate } from "./bookkeepingHandoff";
+
+export type BillingLineInput={description:string;quantity:string;unit_price:string;vat_rate:string};
+export function calculateBillingLine(line:BillingLineInput){
+  const description=line.description.trim();
+  if(!description||description.length>500)throw new Error("Enter a valid service description");
+  const quantity=parsePence(line.quantity),price=parsePence(line.unit_price),rate=parsePence(line.vat_rate);
+  if(quantity<=0||quantity>1000000||price<=0||rate>10000)throw new Error("Enter a positive quantity and price and VAT from 0 to 100%");
+  const net=Math.floor((quantity*price+50)/100);
+  if(!Number.isSafeInteger(net)||net<=0||net>100000000000)throw new Error("Line total is outside supported range");
+  const vat=Math.floor((net*rate+5000)/10000);
+  return {description,quantity:quantity/100,unit_price:price/100,vat_rate:rate/100,line_total:net/100,netPence:net,vatPence:vat};
+}
+export function calculateBillingDraft(lines:readonly BillingLineInput[]){
+  if(!lines.length||lines.length>100)throw new Error("Enter 1–100 complete invoice lines");
+  const items=lines.map(calculateBillingLine);
+  const netPence=items.reduce((sum,l)=>sum+l.netPence,0),vatPence=items.reduce((sum,l)=>sum+l.vatPence,0);
+  if(netPence+vatPence>100000000000)throw new Error("Invoice total is outside supported range");
+  return {items,subtotal:netPence/100,vatAmount:vatPence/100,total:(netPence+vatPence)/100};
+}
+export function validateBillingDates(issue:string,due:string){
+  if(!validAccountingDate(issue)||(due&&(!validAccountingDate(due)||due<issue)))throw new Error("Enter a valid issue date and a due date on or after issue");
+}
+type InvoiceBalance={status:string;total:number;amount_paid:number;due_date:string|null};
+function storedPence(value:number){
+  const p=Math.round(value*100);
+  if(typeof value!=="number"||!Number.isSafeInteger(p)||p<0||Math.abs(value*100-p)>0.0001)throw new Error("Invalid recorded invoice amount");
+  return p;
+}
+export function billingBalance(row:InvoiceBalance,today:string){
+  const total=storedPence(row.total),paid=storedPence(row.amount_paid);
+  if(paid>total||!["draft","sent","overdue","paid","cancelled"].includes(row.status)||(row.status==="paid"&&paid!==total)||(["draft","cancelled"].includes(row.status)&&paid!==0))throw new Error("Inconsistent recorded payment status");
+  const open=["sent","overdue"].includes(row.status)?total-paid:0;
+  return {outstanding:open,received:["sent","overdue","paid"].includes(row.status)?paid:0,overdue:open>0&&!!row.due_date&&validAccountingDate(row.due_date)&&row.due_date<today?open:0};
+}
+export function billingSummary(rows:readonly InvoiceBalance[],today:string){
+  return rows.reduce((s,r)=>{const x=billingBalance(r,today);return {outstanding:s.outstanding+x.outstanding,received:s.received+x.received,overdue:s.overdue+x.overdue};},{outstanding:0,received:0,overdue:0});
+}
