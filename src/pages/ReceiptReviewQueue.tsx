@@ -79,7 +79,7 @@ export default function ReceiptReviewQueue() {
   });
   const reviewsQ = useQuery({
     queryKey: ["receipt-review-posted", tenantId, user?.id, nav.access.role, clientFilter, ids.join(","), canReadSource],
-    enabled: canView && ids.length > 0,
+    enabled: canReadSource && ids.length > 0,
     queryFn: async () => {
       let query = supabase.from("receipt_posting_reviews")
         .select("id,tenant_id,client_id,document_id,expense_account_id,payment_account_id,journal_entry_id,reviewed_at,review_note",{count:"exact"})
@@ -128,7 +128,7 @@ export default function ReceiptReviewQueue() {
     (docMap.get(row.document_id)?.filename || "").toLowerCase().includes(search.trim().toLowerCase()));
   const selectedClientMismatch = receipt && clientFilter && receipt.client_id !== clientFilter;
   const hasError = receiptsQ.isError || reviewsQ.isError || documentsQ.isError || accountsQ.isError;
-  const reviewRecordsReady=canReadSource&&documentsQ.isSuccess&&!documentsQ.isError&&reviewsQ.isSuccess&&!reviewsQ.isError&&accountsQ.isSuccess&&!accountsQ.isError;
+  const reviewRecordsReady=canReadSource&&receiptsQ.isSuccess&&!receiptsQ.isError&&accountsQ.isSuccess&&!accountsQ.isError&&(ids.length===0||(documentsQ.isSuccess&&!documentsQ.isError&&reviewsQ.isSuccess&&!reviewsQ.isError&&ids.every(id=>docMap.has(id))));
   const isLoading = receiptsQ.isLoading || reviewsQ.isLoading || accountsQ.isLoading || documentsQ.isLoading;
   const reviewScope=JSON.stringify([identityScope,documentFilter,receipt,selectedDoc,posted,accounts,canApprove,reviewRecordsReady]);
   const [confirmedScope,setConfirmedScope]=useState("");
@@ -219,7 +219,7 @@ export default function ReceiptReviewQueue() {
               <div className="flex items-center justify-between gap-3">
                 <CardTitle className="text-lg">Receipts to review</CardTitle>
                 <Button variant="outline" size="sm" disabled={receiptsQ.isFetching}
-                  onClick={() => { void receiptsQ.refetch(); if(canReadSource){void reviewsQ.refetch(); void documentsQ.refetch();} void accountsQ.refetch(); }}>
+                  onClick={() => { void receiptsQ.refetch(); if(canReadSource&&ids.length>0){void reviewsQ.refetch(); void documentsQ.refetch();} void accountsQ.refetch(); }}>
                   <RefreshCw className="mr-1.5 h-4 w-4" /> Refresh
                 </Button>
               </div>
