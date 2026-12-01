@@ -21,6 +21,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Landmark, Plus, ArrowUpRight, ArrowDownLeft, Tag, Sparkles, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { parseBankCsv } from "@/lib/bankCsv";
+import { inspectBankStatement } from "@/lib/bankStatementPreview";
 
 const statusColors: Record<string, string> = {
   active: "bg-success text-success-foreground",
@@ -50,6 +51,9 @@ export default function BankFeeds() {
   const [showPostConfirmation, setShowPostConfirmation] = useState(false);
   const [csvConnectionId, setCsvConnectionId] = useState("");
   const [csvFile, setCsvFile] = useState<File | null>(null);
+  const [csvPreview,setCsvPreview]=useState<{file:File;connectionId:string;scope:string;summary:ReturnType<typeof inspectBankStatement>}|null>(null);
+  const [csvReviewed,setCsvReviewed]=useState(false);
+  const csvScope=JSON.stringify([tenantId,user?.id,nav.access.role,selectedClientId]);
   const [selectedConnection, setSelectedConnection] = useState<string>("all");
   const [catFilter, setCatFilter] = useState<string>("all");
   const [connForm, setConnForm] = useState({ client_id: "", account_name: "", account_number_masked: "", sort_code: "", provider: "manual", ledger_account_id: "" });
@@ -63,6 +67,7 @@ export default function BankFeeds() {
     setTxnForm({ bank_connection_id: "", transaction_date: londonAccountingDate(), description: "", amount: "", reference: "", transaction_type: "debit" });
     setCsvConnectionId("");
     setCsvFile(null);
+    setCsvPreview(null);setCsvReviewed(false);
     setShowAddConnection(false);
     setShowAddTxn(false);
     setShowCsvImport(false);
@@ -184,15 +189,30 @@ export default function BankFeeds() {
     onError: (e: any) => toast.error(e.message),
   });
 
+  const previewCsv=useMutation({
+    mutationFn:async()=>{
+      if(!canEditLedger||!tenantId||!csvFile||!csvConnectionId)throw new Error("Choose an authorised manual account and CSV file");
+      validateBankCsvFile(csvFile);
+      const connection=requireManualBankConnection(connections.find(c=>c.id===csvConnectionId),tenantId,selectedClientId);
+      if(connection.currency!=="GBP")throw new Error("Only GBP bank statements are supported");
+      const summary=inspectBankStatement(parseBankCsv(await csvFile.text()));
+      return {file:csvFile,connectionId:csvConnectionId,scope:csvScope,summary};
+    },
+    onSuccess:(result)=>{setCsvPreview(result);setCsvReviewed(false);},
+    onError:(error:Error)=>{setCsvPreview(null);setCsvReviewed(false);toast.error(error.message);}
+  });
+  const currentCsvPreview=csvPreview&&csvPreview.file===csvFile&&csvPreview.connectionId===csvConnectionId&&csvPreview.scope===csvScope?csvPreview:null;
   const importCsv = useMutation({
     mutationFn: async () => {
       if (!profile?.tenant_id || !canEditLedger) throw new Error("CSV import is not authorised");
       if (!csvFile || !csvConnectionId) throw new Error("Choose a CSV file and bank account");
       validateBankCsvFile(csvFile);
       const connection = requireManualBankConnection(connections.find((item: any) => item.id === csvConnectionId), profile.tenant_id, selectedClientId);
+      if(connection.currency!=="GBP")throw new Error("Only GBP bank statements are supported");
+      if(!currentCsvPreview||!csvReviewed)throw new Error("Review this statement preview before importing");
       const parsed = parseBankCsv(await csvFile.text());
-      if (parsed.transactions.length > 10000) throw new Error("CSV has too many transactions; split it into smaller statements");
-      if (!parsed.transactions.length) throw new Error(parsed.errors[0] || "No valid transactions found");
+      const summary=inspectBankStatement(parsed);
+      if(summary.balanceStatus==="inconsistent"||JSON.stringify(summary)!==JSON.stringify(currentCsvPreview.summary))throw new Error("Statement balances or preview changed; verify the source file");
 
       let imported = 0;
       for (let start = 0; start < parsed.transactions.length; start += 500) {
@@ -207,19 +227,19 @@ export default function BankFeeds() {
           .from("bank_transactions")
           .upsert(batch, { onConflict: "bank_connection_id,provider_transaction_id", ignoreDuplicates: true })
           .select("id");
-        if (error) throw error;
-        imported += data?.length ?? 0;
+        if (error || !data) throw new Error(`Import stopped after ${imported} confirmed new rows. Refresh and compare the statement before retrying; the last batch may have committed.`);
+        imported += data.length;
       }
-      return { imported, parsed: parsed.transactions.length, skippedRows: parsed.errors.length };
+      return { imported, parsed: parsed.transactions.length };
     },
-    onSuccess: ({ imported, parsed, skippedRows }) => {
+    onSuccess: ({ imported, parsed }) => {
       queryClient.invalidateQueries({ queryKey: ["bank_transactions"] });
       setShowCsvImport(false);
       setCsvFile(null);
-      setCsvConnectionId("");
-      toast.success(`${imported} new transactions imported${parsed - imported ? ` · ${parsed - imported} existing rows ignored` : ""}${skippedRows ? ` · ${skippedRows} invalid rows skipped` : ""}`);
+      setCsvConnectionId("");setCsvPreview(null);setCsvReviewed(false);
+      toast.success(`${imported} new transactions imported${parsed - imported ? ` · ${parsed - imported} conflicting IDs ignored; verify against statement` : ""}`);
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: (error: Error) => {void queryClient.invalidateQueries({queryKey:["bank_transactions"]});setCsvReviewed(false);toast.error(error.message);},
   });
 
   const categoriseTxn = useMutation({
@@ -519,27 +539,35 @@ export default function BankFeeds() {
 
       {/* Add Bank Account Dialog */}
       <Dialog open={showCsvImport} onOpenChange={setShowCsvImport}>
-        <DialogContent>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto">
           <DialogHeader><DialogTitle>Import bank statement CSV</DialogTitle></DialogHeader>
           <div className="space-y-4">
             <div className="rounded-xl border border-border bg-muted/50 p-3 text-xs leading-5 text-muted-foreground">
-              Supports common UK bank headings including Date, Description, Amount, Debit, Credit, Balance and Reference. Max 5 MB. Review imported lines before categorising or posting; provider connections are not active.
+              GBP only. Supports Date, Description, Amount or Debit/Credit, Balance and Reference. Max 5 MB and 10,000 rows. Invalid rows block the entire import. Compare the preview with the original statement.
             </div>
             <div className="space-y-2">
               <Label>Bank account</Label>
-              <Select value={csvConnectionId} onValueChange={setCsvConnectionId}>
+              <Select value={csvConnectionId} onValueChange={value=>{setCsvConnectionId(value);setCsvPreview(null);setCsvReviewed(false);}}>
                 <SelectTrigger><SelectValue placeholder="Choose account" /></SelectTrigger>
                 <SelectContent>{connections.filter((connection: any) => connection.provider === "manual").map((connection: any) => <SelectItem key={connection.id} value={connection.id}>{connection.account_name} ({connection.client?.legal_name})</SelectItem>)}</SelectContent>
               </Select>
             </div>
             <div className="space-y-2">
               <Label>CSV file</Label>
-              <Input type="file" accept=".csv,text/csv" onChange={(event) => setCsvFile(event.target.files?.[0] ?? null)} />
+              <Input type="file" accept=".csv,text/csv" onChange={(event) => {setCsvFile(event.target.files?.[0] ?? null);setCsvPreview(null);setCsvReviewed(false);}} />
             </div>
+            <Button variant="outline" onClick={()=>previewCsv.mutate()} disabled={!csvFile||!csvConnectionId||!canEditLedger||previewCsv.isPending||importCsv.isPending}>{previewCsv.isPending?"Checking…":"Preview statement"}</Button>
+            {currentCsvPreview&&<div className="space-y-3 rounded-lg border p-3 text-sm">
+              <p className="font-medium">{currentCsvPreview.summary.count} rows · {currentCsvPreview.summary.firstDate} to {currentCsvPreview.summary.lastDate}</p>
+              <dl className="grid grid-cols-2 gap-2">{[["Money in",currentCsvPreview.summary.credits],["Money out",currentCsvPreview.summary.debits],["Net movement",currentCsvPreview.summary.net]].map(([label,value])=><div key={label}><dt className="text-muted-foreground">{label}</dt><dd className="font-mono">{formatAmount(Number(value))}</dd></div>)}</dl>
+              <p role="status">{currentCsvPreview.summary.balanceStatus==="consistent"?"Adjacent running balances agree in statement order.":currentCsvPreview.summary.balanceStatus==="inconsistent"?"Running balances or date order do not agree. Import blocked; check the source file.":"Running balances cannot be checked from this file."}</p>
+              <p className="text-xs text-muted-foreground">This check does not prove completeness, unique transactions or ledger reconciliation.</p>
+              <label className="flex items-start gap-2"><input type="checkbox" checked={csvReviewed} disabled={currentCsvPreview.summary.balanceStatus==="inconsistent"||importCsv.isPending} onChange={e=>setCsvReviewed(e.target.checked)}/><span>I compared the date range, amounts and account with the original GBP statement.</span></label>
+            </div>}
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setShowCsvImport(false)}>Cancel</Button>
-            <Button onClick={() => importCsv.mutate()} disabled={!csvFile || !csvConnectionId || importCsv.isPending || !canEditLedger}>{importCsv.isPending ? "Importing…" : "Import transactions"}</Button>
+            <Button variant="outline" onClick={() => setShowCsvImport(false)} disabled={importCsv.isPending}>Cancel</Button>
+            <Button onClick={() => importCsv.mutate()} disabled={!currentCsvPreview || !csvReviewed || currentCsvPreview.summary.balanceStatus==="inconsistent" || importCsv.isPending || previewCsv.isPending || !canEditLedger}>{importCsv.isPending ? "Importing…" : "Import reviewed statement"}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
