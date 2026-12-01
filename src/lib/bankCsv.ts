@@ -53,6 +53,7 @@ const parseRows = (input: string) => {
       field += character;
     }
   }
+  if (quoted) throw new Error("Unclosed quoted CSV field");
   row.push(field.trim());
   if (row.some(Boolean)) rows.push(row);
   return rows;
@@ -62,12 +63,14 @@ const findColumn = (headers: string[], names: readonly string[]) => headers.find
 
 const parseMoney = (value: string | undefined) => {
   if (!value?.trim()) return null;
-  const negative = /^\s*\(.*\)\s*$/.test(value);
-  const cleaned = value.replace(/[£,$\s()]/g, "");
-  if (!cleaned) return null;
-  const amount = Number(cleaned);
-  if (!Number.isFinite(amount)) return null;
-  return Math.round((negative ? -Math.abs(amount) : amount) * 100);
+  let raw=value.trim();
+  const parentheses=raw.startsWith("(")&&raw.endsWith(")");
+  if(parentheses)raw=raw.slice(1,-1).trim();
+  const match=/^([+-]?)£?(\d{1,9}|\d{1,3}(?:,\d{3}){1,2})(?:\.(\d{1,2}))?$/.exec(raw);
+  if(!match||(parentheses&&match[1]))return null;
+  const whole=Number(match[2].replace(/,/g,""));
+  const pence=whole*100+Number((match[3]??"").padEnd(2,"0"));
+  return Number.isSafeInteger(pence)?(parentheses||match[1]==="-"?-pence:pence):null;
 };
 
 const parseUkDate = (value: string | undefined) => {
@@ -101,7 +104,8 @@ const stableHash = (value: string) => {
 };
 
 export function parseBankCsv(input: string): BankCsvResult {
-  const rows = parseRows(input.replace(/^\uFEFF/, ""));
+  let rows: string[][];
+  try { rows = parseRows(input.replace(/^\uFEFF/, "")); } catch { return {transactions:[],errors:["Malformed CSV quoting."]}; }
   if (rows.length < 2) return { transactions: [], errors: ["The CSV does not contain any transaction rows."] };
 
   const headers = rows[0].map(normaliseHeader);
@@ -130,9 +134,13 @@ export function parseBankCsv(input: string): BankCsvResult {
     const sourceRow = rowIndex + 2;
     const transactionDate = parseUkDate(row[columns.date]);
     const description = row[columns.description]?.trim();
+    if(row.length!==headers.length){errors.push(`Row ${sourceRow} has an unexpected number of fields.`);return;}
     const directAmount = columns.amount >= 0 ? parseMoney(row[columns.amount]) : null;
     const debit = columns.debit >= 0 ? parseMoney(row[columns.debit]) : null;
     const credit = columns.credit >= 0 ? parseMoney(row[columns.credit]) : null;
+    const balance=columns.balance>=0?parseMoney(row[columns.balance]):null;
+    const invalidMoney=[["amount",columns.amount,directAmount],["debit",columns.debit,debit],["credit",columns.credit,credit],["balance",columns.balance,balance]].some(([,index,parsed])=>typeof index==="number"&&index>=0&&!!row[index]?.trim()&&parsed===null);
+    if(invalidMoney||(debit!==null&&credit!==null&&debit!==0&&credit!==0)||(credit!==null&&credit<0)||(directAmount!==null&&((debit??0)!==0||(credit??0)!==0)&&directAmount!==((credit??0)-Math.abs(debit??0)))){errors.push(`Row ${sourceRow} has invalid or conflicting money fields.`);return;}
     const amountPence = directAmount ?? ((credit ?? 0) - Math.abs(debit ?? 0));
 
     if (!transactionDate || !description || !amountPence) {
@@ -145,14 +153,16 @@ export function parseBankCsv(input: string): BankCsvResult {
     const occurrence = (occurrences.get(canonical) ?? 0) + 1;
     occurrences.set(canonical, occurrence);
 
+    const providerId = `csv_${stableHash(canonical)}_${occurrence}`;
+    if(transactions.some(t=>t.provider_transaction_id===providerId)){errors.push(`Row ${sourceRow} has a conflicting import identifier.`);return;}
     transactions.push({
       transaction_date: transactionDate,
       description,
       amount_pence: amountPence,
-      running_balance_pence: columns.balance >= 0 ? parseMoney(row[columns.balance]) : null,
+      running_balance_pence: balance,
       reference,
       transaction_type: amountPence < 0 ? "debit" : "credit",
-      provider_transaction_id: `csv_${stableHash(canonical)}_${occurrence}`,
+      provider_transaction_id: providerId,
       metadata_json: { source: "csv", source_row: sourceRow },
     });
   });
