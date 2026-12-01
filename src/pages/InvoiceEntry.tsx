@@ -1,4 +1,6 @@
 import { useState, useEffect, useRef } from "react";
+import { InvoicePaymentCandidates } from "@/components/bookkeeping/InvoicePaymentCandidates";
+import { useWorkspaceNavigation } from "@/hooks/useWorkspaceNavigation";
 import { useMutation, useQueryClient, useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -22,9 +24,11 @@ type InvoiceType = "purchase" | "sales" | "petty_cash";
 
 export default function InvoiceEntry() {
   const queryClient = useQueryClient();
+  const nav = useWorkspaceNavigation();
+  const [candidateId,setCandidateId]=useState<string|null>(null);
   const { user } = useAuth();
   const { tenantId, can, loading, userKind } = usePermissions();
-  const canView = !!user && !!tenantId && !loading && userKind === "staff" && can("ledger", "view");
+  const canView = !!user && !!tenantId && !loading && userKind === "staff" && can("ledger", "view") && nav.hasWorkspace("/invoice-entry");
   const canEdit = canView && can("ledger", "edit");
   const { selectedClientId } = useClientContext();
   const [activeTab, setActiveTab] = useState<InvoiceType>("purchase");
@@ -36,6 +40,7 @@ export default function InvoiceEntry() {
   useEffect(() => {
     scopeRef.current = scope;
     setShowForm(false);
+    setCandidateId(null);
     setForm({ date: new Date().toISOString().slice(0, 10), supplier_or_customer: "", reference: "", description: "", net_amount: "", vat_amount: "", account_id: "", bank_account_id: "" });
     setUncertain(false);
     return () => { scopeRef.current = ""; };
@@ -155,7 +160,7 @@ export default function InvoiceEntry() {
       )}
 
       {uncertain && <div role="alert" className="rounded-xl border border-destructive/40 p-4 text-sm">A previous save was not confirmed. Inspect the original journal in history before starting another entry. <Button variant="outline" onClick={async () => { const result = await refetch(); if (result.isSuccess) { setShowForm(false); setUncertain(false); } }}>Refresh history and close draft form</Button></div>}
-      {canView && selectedClientId && <Tabs value={activeTab} onValueChange={(v) => { if (!postMutation.isPending && !uncertain) setActiveTab(v as InvoiceType); }}>
+      {canView && selectedClientId && <Tabs value={activeTab} onValueChange={(v) => { if (!postMutation.isPending && !uncertain) { setActiveTab(v as InvoiceType); setCandidateId(null); } }}>
         <TabsList>
           <TabsTrigger value="purchase" className="gap-1"><ShoppingCart className="w-3.5 h-3.5" /> Purchase</TabsTrigger>
           <TabsTrigger value="sales" className="gap-1"><FileText className="w-3.5 h-3.5" /> Sales</TabsTrigger>
@@ -181,6 +186,7 @@ export default function InvoiceEntry() {
                       <TableHead>Reference</TableHead>
                       <TableHead>Description</TableHead>
                       <TableHead>Status</TableHead>
+                      <TableHead>Payment review</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -190,6 +196,7 @@ export default function InvoiceEntry() {
                         <TableCell className="font-mono text-xs">{j.reference}</TableCell>
                         <TableCell className="text-sm">{j.narration}</TableCell>
                         <TableCell><Badge variant={j.is_posted ? "default" : "secondary"}>{j.is_posted ? "Posted" : inspectQuickEntryLines(j.journal_lines).status === "balanced" ? "Balanced draft" : "Needs review"}</Badge></TableCell>
+                        <TableCell>{j.is_posted && activeTab!=="petty_cash" && nav.hasWorkspace("/bank-feeds") && <Button variant="outline" size="sm" onClick={()=>setCandidateId(j.id)}>Find candidates</Button>}</TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
@@ -199,6 +206,7 @@ export default function InvoiceEntry() {
           </Card>
         </TabsContent>
       </Tabs>}
+      {canView&&selectedClientId&&candidateId&&!isError&&recentJournals.some(j=>j.id===candidateId&&j.is_posted)&&<InvoicePaymentCandidates key={`${scope}:${candidateId}`} invoiceId={candidateId}/>}
 
       <Dialog open={showForm && canEdit && !!selectedClientId} onOpenChange={open => { if (!postMutation.isPending) setShowForm(open); }}>
         <DialogContent className="max-h-[90dvh] overflow-y-auto">
