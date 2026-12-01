@@ -129,6 +129,7 @@ export function parseBankCsv(input: string): BankCsvResult {
   const transactions: ParsedBankTransaction[] = [];
   const errors: string[] = [];
   const occurrences = new Map<string, number>();
+  const identifiers = new Set<string>();
 
   rows.slice(1).forEach((row, rowIndex) => {
     const sourceRow = rowIndex + 2;
@@ -154,7 +155,8 @@ export function parseBankCsv(input: string): BankCsvResult {
     occurrences.set(canonical, occurrence);
 
     const providerId = `csv_${stableHash(canonical)}_${occurrence}`;
-    if(transactions.some(t=>t.provider_transaction_id===providerId)){errors.push(`Row ${sourceRow} has a conflicting import identifier.`);return;}
+    if(identifiers.has(providerId)){errors.push(`Row ${sourceRow} has a conflicting import identifier.`);return;}
+    identifiers.add(providerId);
     transactions.push({
       transaction_date: transactionDate,
       description,
