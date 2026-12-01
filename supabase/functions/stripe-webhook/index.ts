@@ -1,5 +1,6 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import Stripe from "https://esm.sh/stripe@18.5.0";
+import { validateSettlement } from "../_shared/stripeSettlement.ts";
 
 const stripeApiVersion = "2025-08-27.basil";
 
@@ -32,7 +33,7 @@ async function markEvent(
   status: "processed" | "failed",
   lastError: string | null,
 ): Promise<void> {
-  await admin
+  const {data,error}=await admin
     .from("stripe_webhook_events")
     .update({
       status,
@@ -40,7 +41,8 @@ async function markEvent(
       processed_at: status === "processed" ? new Date().toISOString() : null,
       updated_at: new Date().toISOString(),
     })
-    .eq("event_id", eventId);
+    .eq("event_id", eventId).select("event_id");
+  if(error||data?.length!==1)throw new Error("Webhook event status not confirmed");
 }
 
 async function recordInvoicePayment(
@@ -49,51 +51,29 @@ async function recordInvoicePayment(
 ): Promise<void> {
   const invoiceId = session.metadata?.invoice_id;
   const tenantId = session.metadata?.tenant_id;
-  if (!invoiceId || !tenantId || session.payment_status !== "paid") return;
+  if (!invoiceId && !tenantId || session.mode!=="payment") return;
+  if (!invoiceId || !tenantId) throw new Error("Missing invoice settlement binding");
+  if (session.payment_status !== "paid") return;
 
-  const { data: invoice } = await admin
-    .from("invoices")
-    .select("id,tenant_id,total,amount_paid,status")
-    .eq("id", invoiceId)
-    .eq("tenant_id", tenantId)
-    .maybeSingle();
-  if (!invoice || invoice.status === "paid") return;
+  const {data:invoice,error:invoiceError}=await admin.from("invoices")
+    .select("id,tenant_id,total,amount_paid,status,stripe_session_id,stripe_payment_intent_id")
+    .eq("id",invoiceId).eq("tenant_id",tenantId).maybeSingle();
+  if(invoiceError||!invoice)throw new Error("Invoice settlement source unavailable");
+  const settlement=validateSettlement(invoice,session);
+  if(settlement.alreadySettled)return;
 
-  const expectedPence = Math.round((Number(invoice.total) - Number(invoice.amount_paid || 0)) * 100);
-  const metadataPence = Number(session.metadata?.amount_pence || 0);
-  if (session.currency !== "gbp" || session.amount_total !== expectedPence || metadataPence !== expectedPence) {
-    throw new Error(`Invoice payment amount mismatch for ${invoiceId}`);
-  }
-
-  const paymentIntentId = typeof session.payment_intent === "string"
-    ? session.payment_intent
-    : session.payment_intent?.id || null;
-  const { error } = await admin
-    .from("invoices")
-    .update({
-      status: "paid",
-      amount_paid: invoice.total,
-      paid_at: new Date().toISOString(),
-      payment_method: "stripe",
-      stripe_payment_intent_id: paymentIntentId,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", invoiceId)
-    .eq("tenant_id", tenantId)
-    .neq("status", "paid");
-  if (error) throw error;
-
-  await admin.from("audit_log").insert({
-    tenant_id: tenantId,
-    action: "payment_received",
-    entity_name: "invoice",
-    entity_id: invoiceId,
-    after_json: {
-      amount: invoice.total,
-      stripe_event_session_id: session.id,
-      stripe_payment_intent_id: paymentIntentId,
-    },
+  const {data,error}=await admin.from("invoices").update({
+    status:"paid",amount_paid:invoice.total,paid_at:new Date().toISOString(),
+    payment_method:"stripe",stripe_payment_intent_id:settlement.paymentIntentId,
+    updated_at:new Date().toISOString(),
+  }).eq("id",invoiceId).eq("tenant_id",tenantId).eq("stripe_session_id",session.id)
+    .eq("status",invoice.status).eq("total",invoice.total).eq("amount_paid",invoice.amount_paid).select("id");
+  if(error||data?.length!==1)throw new Error("Settlement save not confirmed; reconcile before retrying");
+  const audit=await admin.from("audit_log").insert({
+    tenant_id:tenantId,action:"payment_received",entity_name:"invoice",entity_id:invoiceId,
+    after_json:{amount:invoice.total,stripe_event_session_id:session.id,stripe_payment_intent_id:settlement.paymentIntentId},
   });
+  if(audit.error)throw new Error("Settlement recorded but audit write was not confirmed; inspect the invoice");
 }
 
 async function applySubscriptionCheckout(
@@ -165,10 +145,10 @@ Deno.serve(async (req: Request) => {
   if (!(await claimEvent(admin, event))) return json({ received: true, duplicate: true });
 
   try {
-    if (event.type === "checkout.session.completed") {
+    if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") {
       const session = event.data.object as Stripe.Checkout.Session;
       await recordInvoicePayment(admin, session);
-      await applySubscriptionCheckout(stripe, admin, session);
+      if(event.type==="checkout.session.completed"&&session.mode==="subscription")await applySubscriptionCheckout(stripe, admin, session);
     } else if (event.type === "customer.subscription.deleted") {
       const subscription = event.data.object as Stripe.Subscription;
       await admin
@@ -192,7 +172,7 @@ Deno.serve(async (req: Request) => {
     return json({ received: true });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Webhook processing failed";
-    await markEvent(admin, event.id, "failed", message.slice(0, 500));
+    try {await markEvent(admin, event.id, "failed", message.slice(0, 500));} catch {console.error("Webhook event failure status not confirmed",event.id);}
     console.error("Stripe webhook processing failed", event.id, event.type, message);
     return json({ error: "Webhook processing failed" }, 500);
   }
