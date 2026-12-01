@@ -18,6 +18,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Plus, Trash2, Eye, CreditCard, Banknote } from "lucide-react";
 import { toast } from "sonner";
+import { RecurringInvoiceBuilder } from "@/components/billing/RecurringInvoiceBuilder";
 import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
 
 const statusColors: Record<string, string> = {
@@ -140,7 +141,7 @@ export default function Billing() {
         </TabsContent>
 
         <TabsContent value="recurring" className="mt-4">
-          <Card><CardContent className="p-4 text-sm">Recurring invoice automation is unavailable in this workspace pending scoped template and scheduler verification. Existing templates are preserved.</CardContent></Card>
+          <RecurringInvoiceBuilder />
         </TabsContent>
 
         <TabsContent value="dunning" className="mt-4">
