@@ -22,11 +22,6 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: Generate candidate WebSocket lock (temporary; remove before merge)
-        run: |
-          cp package-lock.json "$RUNNER_TEMP/ws-lock-before.json"
-          npm install --package-lock-only --ignore-scripts
-          node --input-type=module -e 'import fs from "node:fs"; const a=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+"/ws-lock-before.json","utf8")),b=JSON.parse(fs.readFileSync("package-lock.json","utf8")); const changes=Object.fromEntries([...new Set([...Object.keys(a.packages),...Object.keys(b.packages)])].filter(k=>JSON.stringify(a.packages[k])!==JSON.stringify(b.packages[k])).map(k=>[k,b.packages[k]??null])); console.log("WS_LOCK_DIFF="+JSON.stringify(changes)); if(Object.entries(b.packages).some(([k,v])=>/node_modules\/ws$/.test(k)&&v.version!=="8.23.0")) throw new Error("Unpatched ws remains");'
       - run: npm ci
       - uses: denoland/setup-deno@v2
         with:
