@@ -122,7 +122,7 @@ export default function Billing() {
   if(!allowed)return <p role="status">{nav.loading?"Checking billing access…":"Billing workspace unavailable."}</p>;
   return (
     <div className="space-y-6">
-      <WorkspacePageHeader eyebrow="Fees and collections" title="Billing" icon={CreditCard} description="Invoicing, recurring billing, payment tracking and collections." actions={<Button className="gap-2" disabled={!canEdit||uncertain||!clientQ.isSuccess||clientQ.isError||invoiceQ.isError} onClick={() => { setForm({...form,client_id:selectedClientId||"",invoice_number:""}); setShowCreate(true); }}><Plus className="h-4 w-4" /> New Invoice</Button>} />
+      <WorkspacePageHeader eyebrow="Fees and collections" title="Billing" icon={CreditCard} description="Prepare invoice drafts and review recorded collections with client-specific access." actions={<Button className="gap-2" disabled={!canEdit||uncertain||!clientQ.isSuccess||clientQ.isError||invoiceQ.isError} onClick={() => { setForm({...form,client_id:selectedClientId||"",invoice_number:""}); setShowCreate(true); }}><Plus className="h-4 w-4" /> New Invoice</Button>} />
 
       {invoiceQ.isError&&<p role="alert">Billing records unavailable. <Button variant="outline" onClick={()=>void invoiceQ.refetch()}>Retry</Button></p>}
       {uncertain&&<div role="alert" className="rounded-lg border p-4 text-sm">A draft save was not confirmed. Inspect billing records before retrying. <Button variant="outline" onClick={async()=>{const result=await invoiceQ.refetch();if(result.isSuccess){setUncertain(false);setShowCreate(false);}}}>Refresh records</Button></div>}
@@ -196,7 +196,7 @@ export default function Billing() {
                         <TableCell>{inv.clients?.legal_name || "—"}</TableCell>
                         <TableCell className="text-sm">{new Date(inv.issue_date).toLocaleDateString("en-GB")}</TableCell>
                         <TableCell className="text-sm">{inv.due_date ? new Date(inv.due_date).toLocaleDateString("en-GB") : "—"}</TableCell>
-                        <TableCell className="text-right font-mono">£{parseFloat(inv.total).toFixed(2)}</TableCell>
+                        <TableCell className="text-right font-mono">£{Number(inv.total).toFixed(2)}</TableCell>
                         <TableCell><Badge className={statusColors[inv.status]}>{inv.status}</Badge></TableCell>
                         <TableCell>
                           <Button variant="ghost" size="icon" className="h-7 w-7" aria-label={"Review invoice "+inv.invoice_number} onClick={() => setViewInvoiceId(inv.id)}>
@@ -221,7 +221,7 @@ export default function Billing() {
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
                 <Label>Invoice Number *</Label>
-                <Input value={form.invoice_number} onChange={(e) => setForm({ ...form, invoice_number: e.target.value })} placeholder="INV-0001" />
+                <Input value={form.invoice_number} onChange={(e) => setForm({ ...form, invoice_number: e.target.value })} placeholder="Enter your practice’s invoice number" />
               </div>
               <div className="space-y-2">
                 <Label>Client</Label>
@@ -331,18 +331,18 @@ export default function Billing() {
                       <TableRow key={l.id}>
                         <TableCell className="text-sm">{l.description}</TableCell>
                         <TableCell className="text-right font-mono text-sm">{l.quantity}</TableCell>
-                        <TableCell className="text-right font-mono text-sm">£{parseFloat(l.unit_price).toFixed(2)}</TableCell>
-                        <TableCell className="text-right font-mono text-sm">£{parseFloat(l.line_total).toFixed(2)}</TableCell>
+                        <TableCell className="text-right font-mono text-sm">£{Number(l.unit_price).toFixed(2)}</TableCell>
+                        <TableCell className="text-right font-mono text-sm">£{Number(l.line_total).toFixed(2)}</TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
                 </Table>
               )}
 
-              <div className="text-right text-lg font-bold font-mono">Total: £{parseFloat(viewInvoice.total).toFixed(2)}</div>
-              {parseFloat(viewInvoice.amount_paid) > 0 && parseFloat(viewInvoice.amount_paid) < parseFloat(viewInvoice.total) && (
+              <div className="text-right text-lg font-bold font-mono">Total: £{Number(viewInvoice.total).toFixed(2)}</div>
+              {Number(viewInvoice.amount_paid) > 0 && Number(viewInvoice.amount_paid) < Number(viewInvoice.total) && (
                 <div className="text-right text-sm text-muted-foreground">
-                  Paid: £{parseFloat(viewInvoice.amount_paid).toFixed(2)} · Outstanding: £{(parseFloat(viewInvoice.total) - parseFloat(viewInvoice.amount_paid)).toFixed(2)}
+                  Paid: £{Number(viewInvoice.amount_paid).toFixed(2)} · Outstanding: £{(Number(viewInvoice.total) - Number(viewInvoice.amount_paid)).toFixed(2)}
                 </div>
               )}
 
