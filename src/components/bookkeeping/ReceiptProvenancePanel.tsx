@@ -19,12 +19,12 @@ export function ReceiptProvenancePanel({documentId,clientId}:{documentId:string;
     queryFn:async()=>{
       const document=await supabase.from("documents").select("id").eq("tenant_id",tenantId!).eq("client_id",clientId).eq("id",documentId).eq("document_type","receipt").single();
       if(document.error||!document.data)throw new Error("Source unavailable");
-      const extraction=await supabase.from("receipt_extractions").select("document_id,client_id,supplier_name,invoice_number,receipt_date,currency,total_gross_pence,confidence,provenance:raw_json->provenance").eq("tenant_id",tenantId!).eq("client_id",clientId).eq("document_id",documentId).single();
+      const extraction=await supabase.from("receipt_extractions").select("document_id,client_id,supplier_name,invoice_number,receipt_date,currency,total_gross_pence,confidence,raw_json").eq("tenant_id",tenantId!).eq("client_id",clientId).eq("document_id",documentId).single();
       if(extraction.error||!extraction.data)throw new Error("Extraction unavailable");
       const fingerprint=await supabase.from("document_fingerprints").select("sha256").eq("tenant_id",tenantId!).eq("client_id",clientId).eq("document_id",documentId).maybeSingle();
       if(fingerprint.error)throw new Error("Fingerprint lookup unavailable");
       const source=extraction.data;
-      const provenance=inspectReceiptProvenance(source.provenance,fingerprint.data?.sha256);
+      const provenance=inspectReceiptProvenance(source.raw_json && typeof source.raw_json === "object" && !Array.isArray(source.raw_json) ? source.raw_json.provenance : null,fingerprint.data?.sha256);
       if(source.currency!=="GBP"||!source.receipt_date||!Number.isSafeInteger(source.total_gross_pence)||!source.total_gross_pence||source.total_gross_pence<0)return {provenance,confidence:source.confidence,candidates:[],coverage:null};
       const result=await supabase.from("receipt_extractions").select("document_id,client_id,supplier_name,invoice_number,receipt_date,currency,total_gross_pence",{count:"exact"}).eq("tenant_id",tenantId!).eq("client_id",clientId).neq("document_id",documentId).eq("currency","GBP").eq("receipt_date",source.receipt_date).eq("total_gross_pence",source.total_gross_pence).order("document_id").limit(100);
       if(result.error||!result.data||result.count==null)throw new Error("Duplicate candidate lookup unavailable");
