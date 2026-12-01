@@ -22,11 +22,11 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: Generate candidate patched router lock (temporary; remove before merge)
+      - name: Generate candidate patched cross-spawn lock (temporary; remove before merge)
         run: |
           cp package-lock.json "$RUNNER_TEMP/router-lock-before.json"
-          npm install --package-lock-only --ignore-scripts --save-exact react-router-dom@7.18.5
-          node --input-type=module -e 'import fs from "node:fs"; const a=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+"/router-lock-before.json","utf8")),b=JSON.parse(fs.readFileSync("package-lock.json","utf8")); const changes=Object.fromEntries([...new Set([...Object.keys(a.packages),...Object.keys(b.packages)])].filter(k=>JSON.stringify(a.packages[k])!==JSON.stringify(b.packages[k])).map(k=>[k,b.packages[k]??null])); console.log("ROUTER_LOCK_DIFF="+JSON.stringify(changes));'
+          npm update cross-spawn --package-lock-only --ignore-scripts
+          node --input-type=module -e 'import fs from "node:fs"; const a=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+"/router-lock-before.json","utf8")),b=JSON.parse(fs.readFileSync("package-lock.json","utf8")); const changes=Object.fromEntries([...new Set([...Object.keys(a.packages),...Object.keys(b.packages)])].filter(k=>JSON.stringify(a.packages[k])!==JSON.stringify(b.packages[k])).map(k=>[k,b.packages[k]??null])); if(b.packages["node_modules/cross-spawn"]?.version!=="7.1.0") throw new Error("Expected patched cross-spawn 7.1.0"); console.log("CROSS_SPAWN_LOCK_DIFF="+JSON.stringify(changes));'
       - run: npm ci
       - uses: denoland/setup-deno@v2
         with:
