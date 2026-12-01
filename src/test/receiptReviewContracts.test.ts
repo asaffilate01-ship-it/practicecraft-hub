@@ -11,6 +11,16 @@ describe("TaxLounge OCR intake safety", () => {
     expect(queue).toContain('supabase.rpc("post_receipt_review"');
     expect(queue).not.toContain('from("journal_entries")');
   });
+  it("requires entitled source access and complete review records before posting", () => {
+    const queue = readFileSync("src/pages/ReceiptReviewQueue.tsx", "utf8");
+    expect(queue).toContain('nav.hasWorkspace("/receipt-reviews")');
+    expect(queue).toContain('const canReadSource = canView && can("documents", "view")');
+    expect(queue.match(/enabled: canReadSource && ids.length > 0/g)).toHaveLength(2);
+    expect(queue).toContain("ids.every(id=>docMap.has(id))");
+    expect(queue).toContain("!canApprove || !reviewRecordsReady || uncertain");
+    expect(queue).toContain("Posting outcome not confirmed");
+    expect(queue).toContain("Refresh review records");
+  });
   it("validates AI output BEFORE uploading and writing protected extraction records", () => {
     const api = readFileSync("supabase/functions/receipt-ocr/index.ts", "utf8");
     const approval = api.indexOf("await extractReceipt(binding");
