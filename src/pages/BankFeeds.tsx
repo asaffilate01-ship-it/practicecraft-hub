@@ -6,6 +6,7 @@ import { buildManualBankAmount, requireReviewCategory } from "@/lib/bankReview";
 import { londonAccountingDate } from "@/lib/bookkeepingHandoff";
 import { useClientContext } from "@/contexts/ClientContext";
 import { BankOAuthPilot } from "@/components/bank/BankOAuthPilot";
+import { BankReviewSignals } from "@/components/bookkeeping/BankReviewSignals";
 import { usePermissions } from "@/hooks/usePermissions";
 import { requireConsistentBankTransaction, requireManualBankConnection, validateBankCsvFile } from "@/lib/bankFeedSafety";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -423,6 +424,7 @@ export default function BankFeeds() {
             </Select>
           </div>
 
+          {!transactionsError&&!loadingTxns&&<BankReviewSignals key={JSON.stringify([tenantId,user?.id,nav.access.role,selectedClientId,selectedConnection,catFilter])} rows={transactions}/>}
           <Card className="workspace-panel overflow-hidden">
             <CardContent className="overflow-x-auto pt-6">
               {transactionsError ? <p role="alert">Transactions unavailable. Refresh before reviewing.</p> : loadingTxns ? (
