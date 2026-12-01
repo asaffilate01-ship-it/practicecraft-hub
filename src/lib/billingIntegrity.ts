@@ -7,7 +7,9 @@ export function calculateBillingLine(line:BillingLineInput){
   if(!description||description.length>500)throw new Error("Enter a valid service description");
   const quantity=parsePence(line.quantity),price=parsePence(line.unit_price),rate=parsePence(line.vat_rate);
   if(quantity<=0||quantity>1000000||price<=0||rate>10000)throw new Error("Enter a positive quantity and price and VAT from 0 to 100%");
-  const net=Math.floor((quantity*price+50)/100);
+  const product=quantity*price;
+  if(!Number.isSafeInteger(product)||product>10000000000000)throw new Error("Line total is outside supported range");
+  const net=Math.floor((product+50)/100);
   if(!Number.isSafeInteger(net)||net<=0||net>100000000000)throw new Error("Line total is outside supported range");
   const vat=Math.floor((net*rate+5000)/10000);
   return {description,quantity:quantity/100,unit_price:price/100,vat_rate:rate/100,line_total:net/100,netPence:net,vatPence:vat};
@@ -35,5 +37,7 @@ export function billingBalance(row:InvoiceBalance,today:string){
   return {outstanding:open,received:["sent","overdue","paid"].includes(row.status)?paid:0,overdue:open>0&&!!row.due_date&&validAccountingDate(row.due_date)&&row.due_date<today?open:0};
 }
 export function billingSummary(rows:readonly InvoiceBalance[],today:string){
-  return rows.reduce((s,r)=>{const x=billingBalance(r,today);return {outstanding:s.outstanding+x.outstanding,received:s.received+x.received,overdue:s.overdue+x.overdue};},{outstanding:0,received:0,overdue:0});
+  const result=rows.reduce((s,r)=>{const x=billingBalance(r,today);return {outstanding:s.outstanding+x.outstanding,received:s.received+x.received,overdue:s.overdue+x.overdue};},{outstanding:0,received:0,overdue:0});
+  if(!Object.values(result).every(Number.isSafeInteger))throw new Error("Billing totals exceed supported precision");
+  return result;
 }
