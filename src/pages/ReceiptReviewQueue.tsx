@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
+import { useWorkspaceNavigation } from "@/hooks/useWorkspaceNavigation";
 import { useClientContext } from "@/contexts/ClientContext";
 import { usePermissions } from "@/hooks/usePermissions";
 import { buildReceiptPostingPreview, reviewNoteIsValid, type ReceiptDraft } from "@/lib/receiptReview";
@@ -23,22 +24,27 @@ const money = (pence: number | null | undefined) =>
 
 export default function ReceiptReviewQueue() {
   const { user } = useAuth();
+  const nav=useWorkspaceNavigation();
   const { tenantId, can, userKind, loading: roleLoading } = usePermissions();
   const { selectedClientId } = useClientContext();
   const [searchParams, setSearchParams] = useSearchParams();
   const clientFilter = selectedClientId || searchParams.get("client") || null;
   const documentFilter = searchParams.get("document") || "";
   const queryClient = useQueryClient();
-  const canView = !!tenantId && !!user && userKind === "staff" && !roleLoading && can("ledger", "view") && can("ocr", "view");
+  const canView = !!tenantId && !!user && userKind === "staff" && !roleLoading && can("ledger", "view") && can("ocr", "view") && nav.hasWorkspace("/receipt-reviews");
+  const canReadSource = canView && can("documents", "view");
   const canApprove = canView && can("documents", "view") && can("ledger", "edit") && can("ocr", "approve");
   const [expenseId, setExpenseId] = useState("");
   const [bankId, setBankId] = useState("");
   const [note, setNote] = useState("");
   const [checked, setChecked] = useState(false);
   const [search, setSearch] = useState("");
+  const [uncertain,setUncertain]=useState(false);
+  const identityScope=JSON.stringify([tenantId,user?.id,nav.access.role,clientFilter,canReadSource]);
+  useEffect(()=>{setSearch("");setUncertain(false);},[identityScope]);
 
   const receiptsQ = useQuery({
-    queryKey: ["receipt-review-extractions", tenantId, user?.id, clientFilter, documentFilter, canView],
+    queryKey: ["receipt-review-extractions", tenantId, user?.id, nav.access.role, clientFilter, documentFilter, canView],
     enabled: canView,
     queryFn: async () => {
       let query = supabase.from("receipt_extractions")
@@ -60,49 +66,52 @@ export default function ReceiptReviewQueue() {
   });
   const ids = canView&&receiptsQ.isSuccess&&!receiptsQ.isError ? (receiptsQ.data ?? []).map(item => item.document_id) : [];
   const documentsQ = useQuery({
-    queryKey: ["receipt-review-documents", tenantId, user?.id, clientFilter, ids.join(",")],
-    enabled: canView && ids.length > 0,
+    queryKey: ["receipt-review-documents", tenantId, user?.id, nav.access.role, clientFilter, ids.join(","), canReadSource],
+    enabled: canReadSource && ids.length > 0,
     queryFn: async () => {
-      const { data, error } = await supabase.from("documents")
-        .select("id,tenant_id,client_id,filename,storage_path,document_type,status")
+      const { data, error, count } = await supabase.from("documents")
+        .select("id,tenant_id,client_id,filename,storage_path,document_type,status",{count:"exact"})
         .eq("tenant_id", tenantId!).in("id", ids);
       if (error) throw error;
-      return data ?? [];
+      if(!data||count!==data.length)throw new Error("Incomplete source document records");
+      return data;
     },
   });
   const reviewsQ = useQuery({
-    queryKey: ["receipt-review-posted", tenantId, user?.id, clientFilter, ids.join(",")],
+    queryKey: ["receipt-review-posted", tenantId, user?.id, nav.access.role, clientFilter, ids.join(","), canReadSource],
     enabled: canView && ids.length > 0,
     queryFn: async () => {
       let query = supabase.from("receipt_posting_reviews")
-        .select("id,tenant_id,client_id,document_id,expense_account_id,payment_account_id,journal_entry_id,reviewed_at,review_note")
+        .select("id,tenant_id,client_id,document_id,expense_account_id,payment_account_id,journal_entry_id,reviewed_at,review_note",{count:"exact"})
         .eq("tenant_id", tenantId!).in("document_id", ids)
         .order("reviewed_at", { ascending: false });
       if (clientFilter) query = query.eq("client_id", clientFilter);
-      const { data, error } = await query;
+      const { data, error, count } = await query;
       if (error) throw error;
-      return data ?? [];
+      if(!data||count!==data.length)throw new Error("Incomplete receipt review records");
+      return data;
     },
   });
   const accountsQ = useQuery({
-    queryKey: ["receipt-review-ledger", tenantId, user?.id],
+    queryKey: ["receipt-review-ledger", tenantId, user?.id, nav.access.role, canView],
     enabled: canView,
     queryFn: async () => {
-      const { data, error } = await supabase.from("chart_of_accounts")
-        .select("id,code,name,account_type,is_active")
+      const { data, error, count } = await supabase.from("chart_of_accounts")
+        .select("id,code,name,account_type,is_active",{count:"exact"})
         .eq("tenant_id", tenantId!).eq("is_active", true).order("code");
       if (error) throw error;
-      return data ?? [];
+      if(!data||count!==data.length)throw new Error("Incomplete active ledger accounts");
+      return data;
     },
   });
 
   const receipt = (canView&&receiptsQ.isSuccess&&!receiptsQ.isError?receiptsQ.data:[]).find(row => row.document_id === documentFilter);
   const docMap = useMemo(() =>
-    new Map((documentsQ.isSuccess&&!documentsQ.isError?documentsQ.data:[]).map(doc => [doc.id, doc])),
-    [documentsQ.data,documentsQ.isSuccess,documentsQ.isError]);
+    new Map((canReadSource&&documentsQ.isSuccess&&!documentsQ.isError?documentsQ.data:[]).map(doc => [doc.id, doc])),
+    [canReadSource,documentsQ.data,documentsQ.isSuccess,documentsQ.isError]);
   const postedMap = useMemo(() =>
-    new Map((reviewsQ.isSuccess&&!reviewsQ.isError?reviewsQ.data:[]).map(review => [review.document_id, review])),
-    [reviewsQ.data,reviewsQ.isSuccess,reviewsQ.isError]);
+    new Map((canReadSource&&reviewsQ.isSuccess&&!reviewsQ.isError?reviewsQ.data:[]).map(review => [review.document_id, review])),
+    [canReadSource,reviewsQ.data,reviewsQ.isSuccess,reviewsQ.isError]);
   const selectedDoc = docMap.get(documentFilter);
   const posted = postedMap.get(documentFilter);
   const accounts = accountsQ.isSuccess&&!accountsQ.isError?accountsQ.data:[];
@@ -119,8 +128,9 @@ export default function ReceiptReviewQueue() {
     (docMap.get(row.document_id)?.filename || "").toLowerCase().includes(search.trim().toLowerCase()));
   const selectedClientMismatch = receipt && clientFilter && receipt.client_id !== clientFilter;
   const hasError = receiptsQ.isError || reviewsQ.isError || documentsQ.isError || accountsQ.isError;
+  const reviewRecordsReady=canReadSource&&documentsQ.isSuccess&&!documentsQ.isError&&reviewsQ.isSuccess&&!reviewsQ.isError&&accountsQ.isSuccess&&!accountsQ.isError;
   const isLoading = receiptsQ.isLoading || reviewsQ.isLoading || accountsQ.isLoading || documentsQ.isLoading;
-  const reviewScope=JSON.stringify([tenantId,user?.id,clientFilter,documentFilter,receipt,selectedDoc,posted,accounts,canApprove]);
+  const reviewScope=JSON.stringify([identityScope,documentFilter,receipt,selectedDoc,posted,accounts,canApprove,reviewRecordsReady]);
   const [confirmedScope,setConfirmedScope]=useState("");
   const currentScope=useRef(reviewScope);currentScope.current=reviewScope;
   useEffect(()=>{setExpenseId("");setBankId("");setNote("");setChecked(false);},[reviewScope]);
@@ -154,7 +164,7 @@ export default function ReceiptReviewQueue() {
 
   const post = useMutation({
     mutationFn: async () => {
-      if (!canApprove || !tenantId || !user || hasError || isLoading || currentScope.current!==reviewScope) throw new Error("Receipt posting is not authorised");
+      if (!canApprove || !reviewRecordsReady || uncertain || !tenantId || !user || hasError || isLoading || currentScope.current!==reviewScope) throw new Error("Receipt posting is not authorised");
       if (!receipt || !selectedDoc || selectedClientMismatch || posted)
         throw new Error("Select an unposted receipt for this client");
       if (receipt.tenant_id !== tenantId || selectedDoc.tenant_id !== tenantId ||
@@ -173,7 +183,7 @@ export default function ReceiptReviewQueue() {
         p_payment_account_id: bankId,
         p_review_note: note.trim(),
       });
-      if (error) throw error;
+      if (error) {setUncertain(true);throw new Error("Posting outcome not confirmed. Refresh the review records and inspect the ledger before retrying.");}
       return data;
     },
     onSuccess: () => {
@@ -183,7 +193,7 @@ export default function ReceiptReviewQueue() {
       setNote("");
       toast.success("Reviewed receipt was posted to the ledger with an audit record");
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: (error: Error) => {void queryClient.invalidateQueries({queryKey:["receipt-review-posted",tenantId]});void queryClient.invalidateQueries({queryKey:["journal_entries"]});setChecked(false);toast.error(error.message);},
   });
 
   return (
@@ -197,6 +207,8 @@ export default function ReceiptReviewQueue() {
       {!canView && !roleLoading && <div role="alert" className="rounded-xl border p-5 text-sm">
         Ledger and OCR viewing permissions are required for this review queue.
       </div>}
+      {canView&&!canReadSource&&<p role="status" className="text-sm text-muted-foreground">Source and posting records require document viewing permission; review status is unavailable.</p>}
+      {uncertain&&<div role="alert" className="rounded-lg border p-4 text-sm">A posting request was not confirmed. Inspect the ledger before retrying. <Button variant="outline" disabled={reviewsQ.isFetching} onClick={async()=>{const result=await reviewsQ.refetch();if(result.isSuccess){setUncertain(false);setChecked(false);}}}>Refresh review records</Button></div>}
       {hasError && <div role="alert" className="rounded-xl border border-destructive/50 p-4 text-sm text-destructive">
         Some authorised review records could not be loaded. Totals and status are incomplete; retry before posting. {documentFilter&&<Button variant="outline" className="ml-2" onClick={()=>setSearchParams(clientFilter?{client:clientFilter}:{})}>Clear selected document</Button>}
       </div>}
@@ -207,12 +219,12 @@ export default function ReceiptReviewQueue() {
               <div className="flex items-center justify-between gap-3">
                 <CardTitle className="text-lg">Receipts to review</CardTitle>
                 <Button variant="outline" size="sm" disabled={receiptsQ.isFetching}
-                  onClick={() => { void receiptsQ.refetch(); void reviewsQ.refetch(); void documentsQ.refetch(); }}>
+                  onClick={() => { void receiptsQ.refetch(); if(canReadSource){void reviewsQ.refetch(); void documentsQ.refetch();} void accountsQ.refetch(); }}>
                   <RefreshCw className="mr-1.5 h-4 w-4" /> Refresh
                 </Button>
               </div>
               <CardDescription>
-                {hasError || isLoading ? "Counts unavailable" :
+                {hasError || isLoading || !reviewRecordsReady ? "Review counts unavailable" :
                   `${displayRows.filter(row => !postedMap.has(row.document_id)).length} unposted in this view`}
               </CardDescription>
               <Input aria-label="Find a receipt" placeholder="Search supplier or filename" value={search}
@@ -234,7 +246,7 @@ export default function ReceiptReviewQueue() {
                         className={`w-full rounded-xl border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${active ? "border-primary bg-accent/50" : "hover:bg-muted/40"}`}>
                         <div className="flex items-center justify-between gap-2">
                           <span className="truncate text-sm font-semibold">{row.supplier_name || "Supplier not extracted"}</span>
-                          <Badge variant={isPosted ? "default" : "secondary"}>{isPosted ? "Posted" : "Review"}</Badge>
+                          <Badge variant={isPosted ? "default" : "secondary"}>{!reviewRecordsReady ? "Status unavailable" : isPosted ? "Posted" : "Review"}</Badge>
                         </div>
                         <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                           <span className="max-w-[175px] truncate">{docMap.get(row.document_id)?.filename || "Receipt"}</span>
@@ -251,7 +263,7 @@ export default function ReceiptReviewQueue() {
               <CardDescription>Every posting is recorded with the reviewer, source values and selected ledger accounts.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-5">
-              {!receipt || !selectedDoc || selectedClientMismatch ? (
+              {!receipt || !selectedDoc || selectedClientMismatch || !reviewRecordsReady ? (
                 <p className="py-8 text-sm text-muted-foreground">
                   Select a receipt with an available source document to review its extracted figures.
                 </p>
@@ -324,7 +336,7 @@ export default function ReceiptReviewQueue() {
                       {!canApprove && <p className="text-xs text-muted-foreground">
                         Posting requires documents.view, ledger.edit and ocr.approve. Viewing a draft does not grant posting rights.
                       </p>}
-                      <Button className="w-full" disabled={!canApprove || !checked || confirmedScope!==reviewScope || !reviewNoteIsValid(note) ||
+                      <Button className="w-full" disabled={!canApprove || !reviewRecordsReady || uncertain || !checked || confirmedScope!==reviewScope || !reviewNoteIsValid(note) ||
                           !preview?.data || post.isPending || hasError || isLoading || !selectedDoc || !receipt}
                         onClick={() => post.mutate()}>
                         <ShieldCheck className="mr-2 h-4 w-4" /> {post.isPending ? "Posting reviewed receipt…" : "Approve and post journal"}
