@@ -10,6 +10,7 @@ import { buildReceiptPostingPreview, reviewNoteIsValid, type ReceiptDraft } from
 import { safeClientDocumentPath } from "@/lib/documentRequestFlow";
 import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
 import { ReceiptBankCandidates } from "@/components/bookkeeping/ReceiptBankCandidates";
+import { ReceiptProvenancePanel } from "@/components/bookkeeping/ReceiptProvenancePanel";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -285,6 +286,7 @@ export default function ReceiptReviewQueue() {
                     <div><dt className="text-xs text-muted-foreground">Gross</dt><dd className="mt-1 font-semibold tabular-nums">{money(receipt.total_gross_pence)}</dd></div>
                   </dl>
                   {canView && can("documents","view") && receipt.client_id && receipt.tenant_id===tenantId && selectedDoc.tenant_id===tenantId && selectedDoc.client_id===receipt.client_id && selectedDoc.document_type==="receipt" && !hasError && !isLoading && <ReceiptBankCandidates key={JSON.stringify([tenantId,user?.id,receipt.client_id,receipt.document_id])} documentId={receipt.document_id} clientId={receipt.client_id}/>}
+                  {canReadSource && receipt.client_id && receipt.tenant_id===tenantId && selectedDoc.tenant_id===tenantId && selectedDoc.client_id===receipt.client_id && selectedDoc.document_type==="receipt" && !hasError && !isLoading && <ReceiptProvenancePanel key={JSON.stringify([tenantId,user?.id,nav.access.role,receipt.client_id,receipt.document_id])} documentId={receipt.document_id} clientId={receipt.client_id}/>}
                   {posted ? (
                     <div role="status" className="space-y-2 rounded-xl border p-4 text-sm">
                       <p className="flex items-center gap-2 font-semibold"><CheckCircle2 className="h-4 w-4" /> Posted after human review</p>
