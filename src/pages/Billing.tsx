@@ -1,7 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
-import { useAuth } from "@/contexts/AuthContext";
+import { useWorkspaceNavigation } from "@/hooks/useWorkspaceNavigation";
+import { useClientContext } from "@/contexts/ClientContext";
+import { londonAccountingDate } from "@/lib/bookkeepingHandoff";
+import { calculateBillingLine, calculateBillingDraft, validateBillingDates, billingSummary } from "@/lib/billingIntegrity";
+import { Link } from "react-router-dom";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -14,10 +18,6 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Plus, Trash2, Eye, CreditCard, Banknote } from "lucide-react";
 import { toast } from "sonner";
-import { InvoicePaymentButton } from "@/components/billing/InvoicePaymentButton";
-import { SubscriptionPlans } from "@/components/billing/SubscriptionPlans";
-import { RecurringInvoiceBuilder } from "@/components/billing/RecurringInvoiceBuilder";
-import { DunningWorkflow } from "@/components/billing/DunningWorkflow";
 import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
 
 const statusColors: Record<string, string> = {
@@ -30,110 +30,85 @@ const statusColors: Record<string, string> = {
 
 export default function Billing() {
   const queryClient = useQueryClient();
-  const { user } = useAuth();
+  const nav=useWorkspaceNavigation();
+  const {tenantId,user}=nav;
+  const {selectedClientId}=useClientContext();
+  const allowed=!!tenantId&&!!user&&!nav.loading&&nav.hasWorkspace("/billing");
+  const canEdit=allowed&&nav.access.can("billing","edit");
+  const [uncertain,setUncertain]=useState(false);
   const [showCreate, setShowCreate] = useState(false);
-  const [viewInvoice, setViewInvoice] = useState<any>(null);
+  const [viewInvoiceId,setViewInvoiceId]=useState<string|null>(null);
   const [form, setForm] = useState({
-    client_id: "", invoice_number: "", issue_date: new Date().toISOString().split("T")[0], due_date: "", notes: "",
+    client_id: "", invoice_number: "", issue_date: londonAccountingDate(), due_date: "", notes: "",
   });
   const [lines, setLines] = useState<{ description: string; quantity: string; unit_price: string; vat_rate: string }[]>([
     { description: "", quantity: "1", unit_price: "", vat_rate: "20" },
   ]);
 
-  const { data: profile } = useQuery({
-    queryKey: ["profile", user?.id],
-    queryFn: async () => {
-      const { data, error } = await supabase.from("profiles").select("tenant_id").eq("id", user!.id).single();
-      if (error) throw error;
+  useEffect(()=>{
+    setShowCreate(false);setViewInvoiceId(null);setUncertain(false);
+    setForm({client_id:selectedClientId||"",invoice_number:"",issue_date:londonAccountingDate(),due_date:"",notes:""});
+    setLines([{description:"",quantity:"1",unit_price:"",vat_rate:"20"}]);
+  },[tenantId,user?.id,nav.access.role,selectedClientId,canEdit]);
+  const invoiceQ=useQuery({
+    queryKey:["invoices",tenantId,user?.id,nav.access.role,selectedClientId,allowed],
+    enabled:allowed,
+    queryFn:async()=>{
+      let q=supabase.from("invoices").select("id,client_id,invoice_number,issue_date,due_date,total,amount_paid,status,clients(legal_name)",{count:"exact"}).eq("tenant_id",tenantId!);
+      if(selectedClientId)q=q.eq("client_id",selectedClientId);
+      const {data,error,count}=await q.order("issue_date",{ascending:false}).limit(500);
+      if(error||!data||count==null)throw new Error("Invoice records unavailable");
+      return {rows:data,count};
+    }
+  });
+  const invoices=allowed&&invoiceQ.isSuccess&&!invoiceQ.isError?invoiceQ.data.rows:[];
+  const isLoading=invoiceQ.isLoading;
+  const clientQ=useQuery({
+    queryKey:["billing-client-options",tenantId,user?.id,nav.access.role,selectedClientId,canEdit],
+    enabled:canEdit,
+    queryFn:async()=>{
+      let q=supabase.from("clients").select("id,legal_name",{count:"exact"}).eq("tenant_id",tenantId!).eq("status","active");
+      if(selectedClientId)q=q.eq("id",selectedClientId);
+      const {data,error,count}=await q.order("legal_name");
+      if(error||!data||count!==data.length)throw new Error("Complete client options unavailable");
       return data;
-    },
-    enabled: !!user,
+    }
   });
-
-  const { data: invoices = [], isLoading } = useQuery({
-    queryKey: ["invoices", profile?.tenant_id],
-    queryFn: async () => {
-      const { data, error } = await supabase.from("invoices").select("*, clients(legal_name), invoice_lines(*)").order("issue_date", { ascending: false });
-      if (error) throw error;
+  const clients=clientQ.isSuccess&&!clientQ.isError?clientQ.data:[];
+  const viewInvoice=invoices.find(i=>i.id===viewInvoiceId);
+  const detailQ=useQuery({
+    queryKey:["billing-invoice-lines",tenantId,user?.id,nav.access.role,selectedClientId,viewInvoiceId,allowed],
+    enabled:allowed&&!!viewInvoice,
+    queryFn:async()=>{
+      const {data,error,count}=await supabase.from("invoice_lines").select("id,description,quantity,unit_price,vat_rate,line_total",{count:"exact"}).eq("invoice_id",viewInvoice!.id).limit(100);
+      if(error||!data||count!==data.length)throw new Error("Complete invoice lines unavailable");
       return data;
-    },
-    enabled: !!profile?.tenant_id,
+    }
   });
-
-  const { data: clients = [] } = useQuery({
-    queryKey: ["clients-list", profile?.tenant_id],
-    queryFn: async () => {
-      const { data, error } = await supabase.from("clients").select("id, legal_name").order("legal_name");
-      if (error) throw error;
-      return data;
+  const complete=invoiceQ.isSuccess&&!invoiceQ.isError&&invoiceQ.data.count===invoices.length;
+  const summary=(()=>{if(!complete)return null;try{return billingSummary(invoices,londonAccountingDate());}catch{return null;}})();
+  const draft=(()=>{try{return {data:calculateBillingDraft(lines),error:""};}catch(e){return {data:null,error:(e as Error).message};}})();
+  const money=(pence:number|null|undefined)=>pence==null?"—":new Intl.NumberFormat("en-GB",{style:"currency",currency:"GBP"}).format(pence/100);
+  const calcLine=(line:typeof lines[number])=>{try{return money(calculateBillingLine(line).netPence);}catch{return "—";}};
+  const createInvoice=useMutation({
+    mutationFn:async()=>{
+      if(!canEdit||!tenantId||!user||uncertain||!clientQ.isSuccess||clientQ.isError||invoiceQ.isError||!clients.some(c=>c.id===form.client_id)||(selectedClientId&&selectedClientId!==form.client_id))throw new Error("Choose an authorised client and refresh billing records");
+      const number=form.invoice_number.trim();
+      if(!number||number.length>80)throw new Error("Enter an invoice number");
+      validateBillingDates(form.issue_date,form.due_date);
+      const calculated=calculateBillingDraft(lines);
+      const {data:existing,error:lookupError}=await supabase.from("invoices").select("id").eq("tenant_id",tenantId).eq("invoice_number",number).limit(1);
+      if(lookupError||!existing)throw new Error("Invoice number check unavailable");
+      if(existing.length)throw new Error("Invoice number already exists");
+      const identity=await supabase.auth.getUser();
+      if(identity.error||identity.data.user?.id!==user.id)throw new Error("Your session changed");
+      const {data:inv,error:invError}=await supabase.from("invoices").insert({tenant_id:tenantId,client_id:form.client_id,invoice_number:number,issue_date:form.issue_date,due_date:form.due_date||null,subtotal:calculated.subtotal,vat_amount:calculated.vatAmount,total:calculated.total,notes:form.notes.trim()||null,status:"draft",amount_paid:0}).select("id").single();
+      if(invError||!inv){setUncertain(true);throw new Error("Invoice draft save not confirmed. Inspect billing records before retrying.");}
+      const {error:linesError}=await supabase.from("invoice_lines").insert(calculated.items.map(({description,quantity,unit_price,vat_rate,line_total})=>({invoice_id:inv.id,description,quantity,unit_price,vat_rate,line_total})));
+      if(linesError){setUncertain(true);throw new Error("Draft header saved but lines not confirmed. Inspect the original invoice before retrying.");}
     },
-    enabled: !!profile?.tenant_id,
-  });
-
-  const calcLine = (l: any) => {
-    const qty = parseFloat(l.quantity) || 0;
-    const price = parseFloat(l.unit_price) || 0;
-    return qty * price;
-  };
-
-  const subtotal = lines.reduce((s, l) => s + calcLine(l), 0);
-  const vatAmount = lines.reduce((s, l) => s + calcLine(l) * ((parseFloat(l.vat_rate) || 0) / 100), 0);
-  const total = subtotal + vatAmount;
-
-  const createInvoice = useMutation({
-    mutationFn: async () => {
-      if (!profile?.tenant_id) throw new Error("No tenant");
-      const validLines = lines.filter(l => l.description.trim() && parseFloat(l.unit_price) > 0);
-      if (validLines.length === 0) throw new Error("Add at least one line item");
-
-      const { data: inv, error: invError } = await supabase.from("invoices").insert({
-        tenant_id: profile.tenant_id,
-        client_id: form.client_id || null,
-        invoice_number: form.invoice_number.trim(),
-        issue_date: form.issue_date,
-        due_date: form.due_date || null,
-        subtotal,
-        vat_amount: vatAmount,
-        total,
-        notes: form.notes.trim() || null,
-      }).select("id").single();
-      if (invError) throw invError;
-
-      const { error: linesError } = await supabase.from("invoice_lines").insert(
-        validLines.map(l => ({
-          invoice_id: inv.id,
-          description: l.description.trim(),
-          quantity: parseFloat(l.quantity) || 1,
-          unit_price: parseFloat(l.unit_price) || 0,
-          vat_rate: parseFloat(l.vat_rate) || 20,
-          line_total: calcLine(l),
-        }))
-      );
-      if (linesError) throw linesError;
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["invoices"] });
-      setShowCreate(false);
-      setForm({ client_id: "", invoice_number: "", issue_date: new Date().toISOString().split("T")[0], due_date: "", notes: "" });
-      setLines([{ description: "", quantity: "1", unit_price: "", vat_rate: "20" }]);
-      toast.success("Invoice created");
-    },
-    onError: (e: any) => toast.error(e.message),
-  });
-
-  const updateStatus = useMutation({
-    mutationFn: async ({ id, status, amount_paid }: { id: string; status: string; amount_paid?: number }) => {
-      const updates: any = { status };
-      if (amount_paid !== undefined) updates.amount_paid = amount_paid;
-      const { error } = await supabase.from("invoices").update(updates).eq("id", id);
-      if (error) throw error;
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["invoices"] });
-      setViewInvoice(null);
-      toast.success("Invoice updated");
-    },
-    onError: (e: any) => toast.error(e.message),
+    onSuccess:()=>{void queryClient.invalidateQueries({queryKey:["invoices"]});setShowCreate(false);setForm({client_id:selectedClientId||"",invoice_number:"",issue_date:londonAccountingDate(),due_date:"",notes:""});setLines([{description:"",quantity:"1",unit_price:"",vat_rate:"20"}]);toast.success("Invoice draft recorded; not sent");},
+    onError:(error:Error)=>{void queryClient.invalidateQueries({queryKey:["invoices"]});toast.error(error.message);}
   });
 
   const addLine = () => setLines([...lines, { description: "", quantity: "1", unit_price: "", vat_rate: "20" }]);
@@ -144,21 +119,16 @@ export default function Billing() {
     setLines(updated);
   };
 
-  const nextInvoiceNumber = () => {
-    const nums = invoices.map((i: any) => {
-      const match = i.invoice_number.match(/(\d+)$/);
-      return match ? parseInt(match[1]) : 0;
-    });
-    const max = nums.length > 0 ? Math.max(...nums) : 0;
-    return `INV-${String(max + 1).padStart(4, "0")}`;
-  };
-
+  if(!allowed)return <p role="status">{nav.loading?"Checking billing access…":"Billing workspace unavailable."}</p>;
   return (
     <div className="space-y-6">
-      <WorkspacePageHeader eyebrow="Fees and collections" title="Billing" icon={CreditCard} description="Invoicing, recurring billing, payment tracking and collections." actions={<Button className="gap-2" onClick={() => { setForm({ ...form, invoice_number: nextInvoiceNumber() }); setShowCreate(true); }}><Plus className="h-4 w-4" /> New Invoice</Button>} />
+      <WorkspacePageHeader eyebrow="Fees and collections" title="Billing" icon={CreditCard} description="Invoicing, recurring billing, payment tracking and collections." actions={<Button className="gap-2" disabled={!canEdit||uncertain||!clientQ.isSuccess||clientQ.isError||invoiceQ.isError} onClick={() => { setForm({...form,client_id:selectedClientId||"",invoice_number:""}); setShowCreate(true); }}><Plus className="h-4 w-4" /> New Invoice</Button>} />
 
+      {invoiceQ.isError&&<p role="alert">Billing records unavailable. <Button variant="outline" onClick={()=>void invoiceQ.refetch()}>Retry</Button></p>}
+      {uncertain&&<div role="alert" className="rounded-lg border p-4 text-sm">A draft save was not confirmed. Inspect billing records before retrying. <Button variant="outline" onClick={async()=>{const result=await invoiceQ.refetch();if(result.isSuccess){setUncertain(false);setShowCreate(false);}}}>Refresh records</Button></div>}
+      {invoiceQ.isSuccess&&!invoiceQ.isError&&<p className="text-sm text-muted-foreground">Showing {invoices.length} of {invoiceQ.data.count} recorded invoices. {summary?"Totals are recorded amounts, not verified bank settlement.":"Summary unavailable: incomplete or inconsistent records."}</p>}
       <Tabs defaultValue="invoices">
-        <TabsList>
+        <TabsList className="h-auto flex-wrap justify-start">
           <TabsTrigger value="invoices">Invoices</TabsTrigger>
           <TabsTrigger value="recurring">Recurring</TabsTrigger>
           <TabsTrigger value="dunning">Collections</TabsTrigger>
@@ -166,15 +136,15 @@ export default function Billing() {
         </TabsList>
 
         <TabsContent value="subscription" className="mt-4">
-          <SubscriptionPlans currentPlan="starter" />
+          <Card><CardContent className="p-4 text-sm space-y-3"><p>Subscription plan and checkout require a verified practice entitlement record. This workspace no longer assumes the Starter plan.</p>{nav.hasWorkspace("/settings")&&<Button asChild variant="outline"><Link to="/settings">Open practice settings</Link></Button>}</CardContent></Card>
         </TabsContent>
 
         <TabsContent value="recurring" className="mt-4">
-          <RecurringInvoiceBuilder />
+          <Card><CardContent className="p-4 text-sm">Recurring invoice automation is unavailable in this workspace pending scoped template and scheduler verification. Existing templates are preserved.</CardContent></Card>
         </TabsContent>
 
         <TabsContent value="dunning" className="mt-4">
-          <DunningWorkflow />
+          <Card><CardContent className="space-y-3 p-4"><h2 className="font-semibold">Collections review</h2><p className="text-sm text-muted-foreground">Read-only recorded balances. Reminder delivery and manual payment confirmation require separate verified workflows.</p>{!summary?<p>Complete valid invoice totals unavailable.</p>:<p>Overdue recorded balance: {money(summary.overdue)}</p>}{invoices.filter(i=>["sent","overdue"].includes(i.status)&&i.due_date&&i.due_date<londonAccountingDate()&&i.amount_paid<i.total).map(i=><div key={i.id} className="flex flex-wrap justify-between gap-2 rounded-lg border p-3 text-sm"><span>{i.invoice_number} · {i.clients?.legal_name||"Client unavailable"}</span><Button variant="outline" size="sm" onClick={()=>setViewInvoiceId(i.id)}>Review invoice</Button></div>)}</CardContent></Card>
         </TabsContent>
 
         <TabsContent value="invoices" className="mt-4 space-y-4">
@@ -183,26 +153,26 @@ export default function Billing() {
             <Card className="p-4">
               <div className="flex items-center gap-2 text-sm text-muted-foreground mb-1"><Banknote className="w-4 h-4" /> Outstanding</div>
               <p className="text-2xl font-bold font-mono">
-                £{invoices.filter((i: any) => i.status === "sent" || i.status === "overdue").reduce((s: number, i: any) => s + (parseFloat(i.total) - parseFloat(i.amount_paid)), 0).toFixed(2)}
+                {money(summary?.outstanding)}
               </p>
             </Card>
             <Card className="p-4">
-              <div className="flex items-center gap-2 text-sm text-muted-foreground mb-1"><CreditCard className="w-4 h-4" /> Paid (All Time)</div>
+              <div className="flex items-center gap-2 text-sm text-muted-foreground mb-1"><CreditCard className="w-4 h-4" /> Recorded receipts</div>
               <p className="text-2xl font-bold font-mono">
-                £{invoices.filter((i: any) => i.status === "paid").reduce((s: number, i: any) => s + parseFloat(i.total), 0).toFixed(2)}
+                {money(summary?.received)}
               </p>
             </Card>
             <Card className="p-4">
               <div className="flex items-center gap-2 text-sm text-muted-foreground mb-1"><Banknote className="w-4 h-4" /> Overdue</div>
               <p className="text-2xl font-bold font-mono text-destructive">
-                £{invoices.filter((i: any) => i.status === "overdue").reduce((s: number, i: any) => s + (parseFloat(i.total) - parseFloat(i.amount_paid)), 0).toFixed(2)}
+                {money(summary?.overdue)}
               </p>
             </Card>
           </div>
 
           <Card>
             <CardContent className="pt-6">
-              {isLoading ? (
+              {invoiceQ.isError ? <p role="alert">Invoice list unavailable.</p> : isLoading ? (
                 <p className="text-center text-muted-foreground py-8">Loading...</p>
               ) : invoices.length === 0 ? (
                 <p className="text-center text-muted-foreground py-8">No invoices yet.</p>
@@ -229,7 +199,7 @@ export default function Billing() {
                         <TableCell className="text-right font-mono">£{parseFloat(inv.total).toFixed(2)}</TableCell>
                         <TableCell><Badge className={statusColors[inv.status]}>{inv.status}</Badge></TableCell>
                         <TableCell>
-                          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setViewInvoice(inv)}>
+                          <Button variant="ghost" size="icon" className="h-7 w-7" aria-label={"Review invoice "+inv.invoice_number} onClick={() => setViewInvoiceId(inv.id)}>
                             <Eye className="w-3.5 h-3.5" />
                           </Button>
                         </TableCell>
@@ -244,9 +214,9 @@ export default function Billing() {
       </Tabs>
 
       {/* Create Invoice Dialog */}
-      <Dialog open={showCreate} onOpenChange={setShowCreate}>
+      <Dialog open={showCreate&&canEdit} onOpenChange={open=>{if(!createInvoice.isPending)setShowCreate(open);}}>
         <DialogContent className="max-w-2xl">
-          <DialogHeader><DialogTitle>New Invoice</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle>New Invoice Draft</DialogTitle></DialogHeader>
           <div className="space-y-4 max-h-[60vh] overflow-y-auto pr-1">
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
@@ -298,7 +268,7 @@ export default function Billing() {
                         <TableCell><Input className="h-8 font-mono" value={line.quantity} onChange={(e) => updateLine(i, "quantity", e.target.value)} /></TableCell>
                         <TableCell><Input className="h-8 font-mono" value={line.unit_price} onChange={(e) => updateLine(i, "unit_price", e.target.value)} placeholder="0.00" /></TableCell>
                         <TableCell><Input className="h-8 font-mono" value={line.vat_rate} onChange={(e) => updateLine(i, "vat_rate", e.target.value)} /></TableCell>
-                        <TableCell className="text-right font-mono text-sm">£{calcLine(line).toFixed(2)}</TableCell>
+                        <TableCell className="text-right font-mono text-sm">{calcLine(line)}</TableCell>
                         <TableCell>
                           {lines.length > 1 && (
                             <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={() => removeLine(i)}><Trash2 className="w-3 h-3" /></Button>
@@ -311,9 +281,9 @@ export default function Billing() {
               </div>
               <div className="flex justify-end">
                 <div className="text-sm space-y-1 text-right">
-                  <div><span className="text-muted-foreground">Subtotal:</span> <span className="font-mono ml-2">£{subtotal.toFixed(2)}</span></div>
-                  <div><span className="text-muted-foreground">VAT:</span> <span className="font-mono ml-2">£{vatAmount.toFixed(2)}</span></div>
-                  <div className="font-bold text-base"><span>Total:</span> <span className="font-mono ml-2">£{total.toFixed(2)}</span></div>
+                  <div><span className="text-muted-foreground">Subtotal:</span> <span className="font-mono ml-2">{money(draft.data?Math.round(draft.data.subtotal*100):null)}</span></div>
+                  <div><span className="text-muted-foreground">VAT:</span> <span className="font-mono ml-2">{money(draft.data?Math.round(draft.data.vatAmount*100):null)}</span></div>
+                  <div className="font-bold text-base"><span>Total:</span> <span className="font-mono ml-2">{money(draft.data?Math.round(draft.data.total*100):null)}</span></div>
                 </div>
               </div>
             </div>
@@ -323,17 +293,18 @@ export default function Billing() {
               <Textarea value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} placeholder="Payment terms, bank details..." rows={2} />
             </div>
           </div>
+          {draft.error&&<p role="status" className="text-sm text-muted-foreground">{draft.error}</p>}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setShowCreate(false)}>Cancel</Button>
-            <Button onClick={() => createInvoice.mutate()} disabled={!form.invoice_number.trim() || createInvoice.isPending}>
-              {createInvoice.isPending ? "Saving..." : "Create Invoice"}
+            <Button variant="outline" disabled={createInvoice.isPending} onClick={() => setShowCreate(false)}>Cancel</Button>
+            <Button onClick={() => createInvoice.mutate()} disabled={!canEdit||uncertain||!draft.data||!form.client_id||!form.invoice_number.trim()||createInvoice.isPending}>
+              {createInvoice.isPending ? "Saving..." : "Save draft"}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
       {/* View Invoice Dialog */}
-      <Dialog open={!!viewInvoice} onOpenChange={(open) => { if (!open) setViewInvoice(null); }}>
+      <Dialog open={!!viewInvoice} onOpenChange={(open) => { if (!open) setViewInvoiceId(null); }}>
         <DialogContent className="max-w-lg">
           <DialogHeader><DialogTitle>Invoice {viewInvoice?.invoice_number}</DialogTitle></DialogHeader>
           {viewInvoice && (
@@ -345,7 +316,7 @@ export default function Billing() {
                 <div><span className="text-muted-foreground">Due:</span> <span className="font-medium ml-1">{viewInvoice.due_date ? new Date(viewInvoice.due_date).toLocaleDateString("en-GB") : "—"}</span></div>
               </div>
 
-              {viewInvoice.invoice_lines?.length > 0 && (
+              {detailQ.isSuccess&&!detailQ.isError&&detailQ.data.length > 0 && (
                 <Table>
                   <TableHeader>
                     <TableRow>
@@ -356,7 +327,7 @@ export default function Billing() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {viewInvoice.invoice_lines.map((l: any) => (
+                    {detailQ.data.map((l: any) => (
                       <TableRow key={l.id}>
                         <TableCell className="text-sm">{l.description}</TableCell>
                         <TableCell className="text-right font-mono text-sm">{l.quantity}</TableCell>
@@ -375,46 +346,9 @@ export default function Billing() {
                 </div>
               )}
 
-              <div className="flex gap-2 justify-end flex-wrap">
-                {viewInvoice.status === "draft" && (
-                  <>
-                    <Button variant="outline" size="sm" onClick={() => updateStatus.mutate({ id: viewInvoice.id, status: "sent" })}>
-                      Mark as Sent
-                    </Button>
-                    <Button size="sm" onClick={async () => {
-                      try {
-                        const { data, error } = await supabase.functions.invoke("stripe", {
-                          body: {
-                            action: "create-invoice-payment",
-                            invoiceId: viewInvoice.id,
-                            successUrl: `${window.location.origin}/billing?payment=success`,
-                            cancelUrl: `${window.location.origin}/billing?payment=cancelled`,
-                          },
-                        });
-                        if (error) throw error;
-                        if (data?.url) {
-                          await supabase.from("invoices").update({
-                            status: "sent",
-                          }).eq("id", viewInvoice.id);
-                          queryClient.invalidateQueries({ queryKey: ["invoices"] });
-                          toast.success("Payment link created and invoice sent");
-                          setViewInvoice(null);
-                        }
-                      } catch (err: any) {
-                        toast.error(err.message || "Failed to create payment link");
-                      }
-                    }}>
-                      <CreditCard className="w-3.5 h-3.5 mr-1" /> Send with Payment Link
-                    </Button>
-                  </>
-                )}
-                {(viewInvoice.status === "sent" || viewInvoice.status === "overdue") && (
-                  <>
-                    <Button variant="outline" size="sm" onClick={() => updateStatus.mutate({ id: viewInvoice.id, status: "paid", amount_paid: parseFloat(viewInvoice.total) })}>Mark Paid</Button>
-                    <InvoicePaymentButton invoiceId={viewInvoice.id} checkoutUrl={viewInvoice.stripe_checkout_url} />
-                  </>
-                )}
-              </div>
+              {detailQ.isError&&<p role="alert">Invoice lines unavailable or incomplete.</p>}
+              {detailQ.isLoading&&<p role="status">Loading invoice lines…</p>}
+              <p className="text-sm text-muted-foreground">Recorded invoice status only. Sending, payment links and payment confirmation are unavailable here until delivery and settlement controls are verified.</p>
             </div>
           )}
         </DialogContent>
