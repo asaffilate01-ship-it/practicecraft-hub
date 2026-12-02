@@ -1,5 +1,5 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import Stripe from "https://esm.sh/stripe@18.5.0";
+import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+import Stripe from "npm:stripe@18.5.0";
 import { validateSettlement } from "../_shared/stripeSettlement.ts";
 
 const stripeApiVersion = "2025-08-27.basil";
@@ -17,7 +17,7 @@ function normalisePlanCode(value: unknown): "starter" | "pro" | "enterprise" | n
   return null;
 }
 
-async function claimEvent(admin: ReturnType<typeof createClient>, event: Stripe.Event): Promise<boolean> {
+async function claimEvent(admin: ReturnType<typeof createClient<any>>, event: Stripe.Event): Promise<boolean> {
   const { data, error } = await admin.rpc("claim_stripe_webhook_event", {
     p_event_id: event.id,
     p_event_type: event.type,
@@ -28,7 +28,7 @@ async function claimEvent(admin: ReturnType<typeof createClient>, event: Stripe.
 }
 
 async function markEvent(
-  admin: ReturnType<typeof createClient>,
+  admin: ReturnType<typeof createClient<any>>,
   eventId: string,
   status: "processed" | "failed",
   lastError: string | null,
@@ -46,7 +46,7 @@ async function markEvent(
 }
 
 async function recordInvoicePayment(
-  admin: ReturnType<typeof createClient>,
+  admin: ReturnType<typeof createClient<any>>,
   session: Stripe.Checkout.Session,
 ): Promise<void> {
   const invoiceId = session.metadata?.invoice_id;
@@ -78,7 +78,7 @@ async function recordInvoicePayment(
 
 async function applySubscriptionCheckout(
   stripe: Stripe,
-  admin: ReturnType<typeof createClient>,
+  admin: ReturnType<typeof createClient<any>>,
   session: Stripe.Checkout.Session,
 ): Promise<void> {
   const tenantId = session.metadata?.tenant_id;
