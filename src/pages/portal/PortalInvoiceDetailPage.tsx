@@ -1,116 +1,45 @@
-import { useParams, Link } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
-import { supabase } from "@/integrations/supabase/client";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { ArrowLeft, Loader2 } from "lucide-react";
-import { InvoicePaymentButton } from "@/components/billing/InvoicePaymentButton";
-import type { Database } from "@/integrations/supabase/types";
+import {useParams,Link,useSearchParams} from "react-router-dom";
+import {useQuery} from "@tanstack/react-query";
+import {supabase} from "@/integrations/supabase/client";
+import {usePortalInvoiceScope} from "@/hooks/usePortalInvoiceScope";
+import {PORTAL_INVOICE_STATUSES,inspectPortalInvoice,portalInvoiceDate} from "@/lib/portalInvoice";
+import {Card,CardContent,CardHeader,CardTitle} from "@/components/ui/card";
+import {Badge} from "@/components/ui/badge";
+import {Button} from "@/components/ui/button";
+import {ArrowLeft,RefreshCw} from "lucide-react";
+import {InvoicePaymentButton} from "@/components/billing/InvoicePaymentButton";
 
-type InvoiceLine = Database["public"]["Tables"]["invoice_lines"]["Row"];
-
-export default function PortalInvoiceDetailPage() {
-  const { invoiceId = "" } = useParams();
-
-  const { data: inv, isLoading } = useQuery({
-    queryKey: ["portal-invoice-detail", invoiceId],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("invoices")
-        .select("*")
-        .eq("id", invoiceId)
-        .single();
-      if (error) throw error;
-      return data;
-    },
-    enabled: !!invoiceId,
+const money=(p:number)=>new Intl.NumberFormat("en-GB",{style:"currency",currency:"GBP"}).format(p/100);
+const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export default function PortalInvoiceDetailPage(){
+  const {invoiceId=""}=useParams();
+  const [params]=useSearchParams();
+  const scope=usePortalInvoiceScope();
+  const q=useQuery({
+    queryKey:["portal-published-invoice-detail",scope.tenantId,scope.userId,scope.role,scope.clientId,invoiceId,scope.allowed],
+    enabled:scope.allowed&&uuid.test(invoiceId),
+    queryFn:async()=>{
+      const invoice=await supabase.from("invoices").select("id,invoice_number,issue_date,due_date,subtotal,vat_amount,total,amount_paid,status,notes").eq("tenant_id",scope.tenantId!).eq("client_id",scope.clientId!).eq("id",invoiceId).in("status",PORTAL_INVOICE_STATUSES).single();
+      if(invoice.error||!invoice.data)throw new Error("Invoice unavailable");
+      const lines=await supabase.from("invoice_lines").select("id,invoice_id,description,quantity,unit_price,vat_rate,line_total,invoices!inner(tenant_id,client_id,status)",{count:"exact"}).eq("invoice_id",invoiceId).eq("invoices.tenant_id",scope.tenantId!).eq("invoices.client_id",scope.clientId!).in("invoices.status",PORTAL_INVOICE_STATUSES).order("created_at").limit(100);
+      if(lines.error||!lines.data||lines.count!==lines.data.length)throw new Error("Complete invoice lines unavailable");
+      return {invoice:invoice.data,lines:lines.data,balance:inspectPortalInvoice(invoice.data,lines.data)};
+    }
   });
-
-  const { data: lines = [] } = useQuery({
-    queryKey: ["portal-invoice-lines", invoiceId],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("invoice_lines")
-        .select("*")
-        .eq("invoice_id", invoiceId)
-        .order("created_at", { ascending: true });
-      if (error) throw error;
-      return data;
-    },
-    enabled: !!invoiceId,
-  });
-
-  if (isLoading) {
-    return (
-      <div className="flex justify-center py-20">
-        <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
-      </div>
-    );
-  }
-
-  if (!inv) {
-    return (
-      <div className="p-6 space-y-4">
-        <Link to="/portal/invoices"><Button variant="ghost" size="sm"><ArrowLeft className="w-4 h-4 mr-1" /> Back</Button></Link>
-        <p className="text-muted-foreground">Invoice not found.</p>
-      </div>
-    );
-  }
-
-  const statusVariant = (s: string): "default" | "secondary" | "destructive" | "outline" => {
-    if (s === "paid") return "default";
-    if (s === "overdue") return "destructive";
-    return "outline";
-  };
-
-  return (
-    <div className="p-6 space-y-6 max-w-2xl">
-      <Link to="/portal/invoices"><Button variant="ghost" size="sm"><ArrowLeft className="w-4 h-4 mr-1" /> Back to Invoices</Button></Link>
-
-      <Card>
-        <CardHeader>
-          <div className="flex items-center justify-between">
-            <CardTitle>{inv.invoice_number}</CardTitle>
-            <Badge variant={statusVariant(inv.status)}>{inv.status}</Badge>
-          </div>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="grid grid-cols-2 gap-4 text-sm">
-            <div><span className="text-muted-foreground">Issued:</span> {new Date(inv.issue_date).toLocaleDateString()}</div>
-            <div><span className="text-muted-foreground">Due:</span> {inv.due_date ? new Date(inv.due_date).toLocaleDateString() : "—"}</div>
-            <div><span className="text-muted-foreground">Subtotal:</span> £{Number(inv.subtotal).toFixed(2)}</div>
-            <div><span className="text-muted-foreground">VAT:</span> £{Number(inv.vat_amount).toFixed(2)}</div>
-            <div className="font-semibold"><span className="text-muted-foreground">Total:</span> £{Number(inv.total).toFixed(2)}</div>
-            <div><span className="text-muted-foreground">Paid:</span> £{Number(inv.amount_paid || 0).toFixed(2)}</div>
-          </div>
-
-          {lines.length > 0 && (
-            <div className="border rounded-lg overflow-hidden">
-              <div className="grid grid-cols-12 bg-muted/50 text-xs font-medium text-muted-foreground px-4 py-2">
-                <div className="col-span-6">Description</div>
-                <div className="col-span-2 text-right">Qty</div>
-                <div className="col-span-2 text-right">Rate</div>
-                <div className="col-span-2 text-right">Amount</div>
-              </div>
-              {(lines as InvoiceLine[]).map((line) => (
-                <div key={line.id} className="grid grid-cols-12 px-4 py-2 border-t text-sm">
-                  <div className="col-span-6">{line.description}</div>
-                  <div className="col-span-2 text-right">{line.quantity}</div>
-                  <div className="col-span-2 text-right">£{Number(line.unit_price || 0).toFixed(2)}</div>
-                  <div className="col-span-2 text-right">£{Number(line.line_total || 0).toFixed(2)}</div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {inv.notes && <p className="text-sm text-muted-foreground">{inv.notes}</p>}
-
-          {inv.status !== "paid" && (
-            <InvoicePaymentButton invoiceId={inv.id} checkoutUrl={inv.stripe_checkout_url} />
-          )}
-        </CardContent>
-      </Card>
-    </div>
-  );
+  const data=scope.allowed&&q.isSuccess&&!q.isError?q.data:null;
+  return <div className="mx-auto max-w-3xl space-y-5 p-3 sm:p-6">
+    <div className="flex flex-wrap items-center justify-between gap-2"><Button asChild variant="ghost"><Link to="/portal/invoices"><ArrowLeft className="mr-2 h-4 w-4"/>Back to invoices</Link></Button>{scope.allowed&&uuid.test(invoiceId)&&<Button variant="outline" disabled={q.isFetching} onClick={()=>void q.refetch()}><RefreshCw className="mr-2 h-4 w-4"/>Refresh</Button>}</div>
+    {!scope.allowed?<p role="status">{scope.loading?"Checking client access…":"Invoice workspace unavailable."}</p>:!uuid.test(invoiceId)||q.isError?<p role="alert">Invoice or complete reconciled line records unavailable. Contact your practice if this persists.</p>:q.isPending?<p role="status">Checking invoice and line records…</p>:data&&<>
+      {params.get("payment")==="success"&&<div role="status" className="rounded-xl border p-4 text-sm">You have returned from checkout. This return does not confirm payment. Refresh to review the recorded invoice status.</div>}
+      {params.get("payment")==="cancelled"&&<p role="status" className="rounded-xl border p-4 text-sm">Checkout was closed. Review the recorded balance before trying again.</p>}
+      <Card><CardHeader><div className="flex flex-wrap items-center justify-between gap-2"><CardTitle className="break-all">{data.invoice.invoice_number}</CardTitle><Badge variant="outline">{data.invoice.status.replace(/_/g," ")}</Badge></div></CardHeader><CardContent className="space-y-5">
+        <dl className="grid grid-cols-2 gap-3 text-sm"><div><dt className="text-muted-foreground">Issued</dt><dd>{portalInvoiceDate(data.invoice.issue_date)}</dd></div><div><dt className="text-muted-foreground">Due</dt><dd>{portalInvoiceDate(data.invoice.due_date)}</dd></div><div><dt className="text-muted-foreground">Net fees</dt><dd>{money(data.balance.net)}</dd></div><div><dt className="text-muted-foreground">VAT</dt><dd>{money(data.balance.vat)}</dd></div><div><dt className="text-muted-foreground">Gross total</dt><dd className="font-semibold">{money(data.balance.total)}</dd></div><div><dt className="text-muted-foreground">Recorded payments</dt><dd>{money(data.balance.paid)}</dd></div></dl>
+        <div className="rounded-xl border bg-muted/30 p-4"><p className="text-sm text-muted-foreground">Recorded outstanding</p><p className="text-2xl font-semibold tabular-nums">{money(data.balance.outstanding)}</p></div>
+        <section className="space-y-2" aria-label="Invoice line items"><h2 className="font-semibold">Invoice items</h2>{data.lines.map(line=><article key={line.id} className="space-y-2 rounded-lg border p-3 text-sm"><p className="break-words font-medium">{line.description}</p><dl className="grid grid-cols-2 gap-2 sm:grid-cols-4"><div><dt className="text-muted-foreground">Quantity</dt><dd>{line.quantity}</dd></div><div><dt className="text-muted-foreground">Unit price</dt><dd>{money(Math.round(line.unit_price*100))}</dd></div><div><dt className="text-muted-foreground">VAT rate</dt><dd>{line.vat_rate}%</dd></div><div><dt className="text-muted-foreground">Net amount</dt><dd>{money(Math.round(line.line_total*100))}</dd></div></dl></article>)}</section>
+        {data.invoice.notes&&<p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">{data.invoice.notes}</p>}
+        {data.balance.canPay&&!q.isFetching&&<InvoicePaymentButton key={JSON.stringify([scope.tenantId,scope.userId,scope.clientId,invoiceId,data.balance.outstanding])} invoiceId={invoiceId}/>}
+        <p className="text-xs text-muted-foreground">Checkout requires fresh server verification. Recorded payments and return URLs are not independent settlement evidence.</p>
+      </CardContent></Card>
+    </>}
+  </div>;
 }
