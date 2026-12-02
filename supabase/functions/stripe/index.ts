@@ -1,5 +1,5 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import Stripe from "https://esm.sh/stripe@18.5.0";
+import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+import Stripe from "npm:stripe@18.5.0";
 import { payableInvoicePence, assertBoundCheckout, trustedStripeCheckoutUrl, validateSettlement } from "../_shared/stripeSettlement.ts";
 import { requirePermissions, AccessError, roleNames } from "../_shared/access.ts";
 
@@ -71,7 +71,7 @@ function priceIdFor(planCode: "starter" | "pro" | "enterprise"): string | null {
   return null;
 }
 
-async function authenticate(req: Request, admin: ReturnType<typeof createClient>): Promise<Caller> {
+async function authenticate(req: Request, admin: ReturnType<typeof createClient<any>>): Promise<Caller> {
   const authHeader = req.headers.get("authorization");
   const token = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
   if (!token) throw new ResponseError(401, "Authentication required");
@@ -120,7 +120,7 @@ async function authenticate(req: Request, admin: ReturnType<typeof createClient>
   };
 }
 
-async function loadInvoice(admin: ReturnType<typeof createClient>, caller: Caller, invoiceId: string) {
+async function loadInvoice(admin: ReturnType<typeof createClient<any>>, caller: Caller, invoiceId: string) {
   const { data: invoice, error } = await admin
     .from("invoices")
     .select("id,tenant_id,client_id,invoice_number,total,amount_paid,status,stripe_session_id,stripe_payment_intent_id")
@@ -180,11 +180,12 @@ Deno.serve(async (req: Request) => {
       const priceId = priceIdFor(planCode);
       if (!priceId) throw new ResponseError(503, `Stripe price is not configured for ${planCode}`);
 
-      const { data: tenant } = await admin
+      const { data: tenant, error: tenantError } = await admin
         .from("tenants")
         .select("id,firm_name,stripe_customer_id")
         .eq("id", caller.tenantId)
         .single();
+      if(tenantError||!tenant)throw new ResponseError(503,"Practice billing record unavailable");
       let customerId = tenant.stripe_customer_id;
       if (!customerId) {
         const customer = await stripe.customers.create(
@@ -292,11 +293,12 @@ Deno.serve(async (req: Request) => {
 
     if (action === "billing-portal") {
       requireBillingOwner(caller);
-      const { data: tenant } = await admin
+      const { data: tenant, error: tenantError } = await admin
         .from("tenants")
         .select("stripe_customer_id")
         .eq("id", caller.tenantId)
         .single();
+      if(tenantError||!tenant)throw new ResponseError(503,"Practice billing record unavailable");
       if (!tenant.stripe_customer_id) throw new ResponseError(400, "No Stripe customer linked");
       const portalSession = await stripe.billingPortal.sessions.create({
         customer: tenant.stripe_customer_id,
