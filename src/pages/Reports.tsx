@@ -6,6 +6,7 @@ import {useWorkspaceNavigation} from "@/hooks/useWorkspaceNavigation";
 import {useClientContext} from "@/contexts/ClientContext";
 import {londonAccountingDate} from "@/lib/bookkeepingHandoff";
 import {reportDateRange,invoiceReport,timeReport} from "@/lib/practiceReporting";
+import {ClientWorkValue} from "@/components/reports/ClientWorkValue";
 import {WorkspacePageHeader} from "@/components/layout/WorkspacePageHeader";
 import {Card,CardContent,CardHeader,CardTitle} from "@/components/ui/card";
 import {Button} from "@/components/ui/button";
@@ -79,6 +80,7 @@ export default function ReportsPage(){
         <p className="text-sm text-muted-foreground">Billable share of recorded time: {t.summary.minutes?Math.round(100*t.summary.billableMinutes/t.summary.minutes):0}%. Not workforce capacity utilisation.</p>
       </>)}
     </section>}
+    {range&&billingAllowed&&timeAllowed&&<ClientWorkValue from={range.from} to={range.to} today={today} clientId={selectedClientId||null}/>}
     <Card><CardContent className="space-y-2 p-4"><h2 className="font-semibold">Reporting limitations</h2><p className="text-sm text-muted-foreground">Actual profitability requires verified costs, fee allocation and a consistent accounting period. WIP requires allocation and write-off records. Forecasting, fee recovery, capacity and compliance reports need separately validated source coverage. No AI or external provider is used for these totals.</p>{!billingAllowed&&!timeAllowed&&<p className="text-sm">Billing or time workspace permission is needed to see the corresponding report.</p>}</CardContent></Card>
   </div>;
 }
