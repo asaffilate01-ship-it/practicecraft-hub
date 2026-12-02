@@ -32,7 +32,7 @@ export default function TimeRecording(){
 function OwnTimeWorkspace({tenantId,userId,role,selectedClientId,selectedClientName,canEdit,canViewReports}:{tenantId:string;userId:string;role:string;selectedClientId:string;selectedClientName:string;canEdit:boolean;canViewReports:boolean}){
   const qc=useQueryClient();
   const [form,setForm]=useState(()=>initial(selectedClientId));
-  const [uncertain,setUncertain]=useState(false);
+  const [uncertain,setUncertain]=useState<string|null>(null);
   const [start,setStart]=useState<number|null>(null);
   const [seconds,setSeconds]=useState(0);
   const active=useRef(true),busy=useRef(false);
@@ -81,10 +81,12 @@ function OwnTimeWorkspace({tenantId,userId,role,selectedClientId,selectedClientN
       if((selectedClientId&&entry.client_id!==selectedClientId)||(entry.client_id&&!clients.some(c=>c.id===entry.client_id)))throw new Error("Choose an authorised client");
       const identity=await supabase.auth.getUser();
       if(identity.error||identity.data.user?.id!==userId||!active.current)throw new Error("Session or workspace changed");
-      const {data,error}=await supabase.from("time_entries").insert({...entry,tenant_id:tenantId,user_id:userId}).select("id").single();
-      if(error||!data){if(active.current)setUncertain(true);throw new Error("Draft save not confirmed. Inspect the recorded entries before retrying.");}
+      const entryId=crypto.randomUUID();
+      if(active.current)setUncertain(entryId);
+      const {data,error}=await supabase.from("time_entries").insert({...entry,id:entryId,tenant_id:tenantId,user_id:userId}).select("id").single();
+      if(error||data?.id!==entryId){throw new Error("Draft save not confirmed. Inspect the recorded entries before retrying.");}
     },
-    onSuccess:()=>{void qc.invalidateQueries({queryKey:["time-entries"]});void qc.invalidateQueries({queryKey:["practice-report-time"]});if(active.current){setForm(initial(selectedClientId));toast.success("Time draft recorded");}},
+    onSuccess:()=>{void qc.invalidateQueries({queryKey:["time-entries"]});void qc.invalidateQueries({queryKey:["practice-report-time"]});if(active.current){setUncertain(null);setForm(initial(selectedClientId));toast.success("Time draft recorded");}},
     onError:(e:Error)=>{void qc.invalidateQueries({queryKey:["time-entries"]});if(active.current)toast.error(e.message);},
     onSettled:()=>{busy.current=false;}
   });
@@ -101,7 +103,7 @@ function OwnTimeWorkspace({tenantId,userId,role,selectedClientId,selectedClientN
     </div>
     {summary&&<p className="text-xs text-muted-foreground">Unrated billable time: {duration(summary.unratedMinutes)}. Rated time is not revenue or verified WIP.</p>}
     {!summary&&<p role="status" className="text-sm text-muted-foreground">Summary unavailable until complete, valid records are loaded.</p>}
-    {uncertain&&<div role="alert" className="rounded-lg border p-4 text-sm space-y-2"><p>Previous save not confirmed. Check your original record before retrying.</p><Button variant="outline" onClick={async()=>{const result=await entriesQ.refetch();if(result.isSuccess&&active.current){setForm(initial(selectedClientId));setUncertain(false);}}}>Refresh entries</Button></div>}
+    {uncertain&&<div role="alert" className="rounded-lg border p-4 text-sm space-y-2"><p>Previous save not confirmed. Check the original record before retrying.</p><Button variant="outline" disabled={save.isPending} onClick={async()=>{const result=await supabase.from("time_entries").select("id").eq("tenant_id",tenantId).eq("user_id",userId).eq("id",uncertain).maybeSingle();if(!active.current)return;if(result.error||!result.data){toast.error("Save remains uncertain; ask a practice administrator to inspect this entry before retrying.");return;}setForm(initial(selectedClientId));setUncertain(null);void entriesQ.refetch();toast.success("Original time draft confirmed");}}>Check original entry</Button><p className="break-all text-xs text-muted-foreground">Reference: {uncertain}</p></div>}
     {canEdit&&<Card><CardHeader><CardTitle className="text-base">New time draft</CardTitle><p className="text-sm text-muted-foreground">The timer is local to this workspace. Leaving or switching client discards unsaved time. Review the date and whole-minute duration before saving.</p></CardHeader><CardContent className="space-y-4">
       {clientsQ.isError&&<p role="alert">Client options unavailable. <Button variant="outline" onClick={()=>void clientsQ.refetch()}>Retry</Button></p>}
       <fieldset disabled={!ready||save.isPending} className="space-y-4">
@@ -115,7 +117,7 @@ function OwnTimeWorkspace({tenantId,userId,role,selectedClientId,selectedClientN
         </div>
         <div className="flex flex-wrap gap-2">
           {start===null?<Button variant="outline" className="min-h-11" onClick={()=>{setSeconds(0);setStart(performance.now());setForm(f=>({...f,date:londonAccountingDate(),minutes:""}));}}><Play className="mr-2 h-4 w-4"/>Start timer</Button>:<Button variant="outline" className="min-h-11" onClick={stop}><Square className="mr-2 h-4 w-4"/>Stop · {Math.floor(seconds/60)}:{String(seconds%60).padStart(2,"0")}</Button>}
-          <Button className="min-h-11" disabled={!preview.entry||start!==null||save.isPending} onClick={()=>{if(busy.current)return;busy.current=true;save.mutate();}}>{save.isPending?"Saving…":"Save draft"}</Button>
+          <Button className="min-h-11" disabled={!ready||!preview.entry||start!==null||save.isPending} onClick={()=>{if(busy.current)return;busy.current=true;save.mutate();}}>{save.isPending?"Saving…":"Save draft"}</Button>
         </div>
         {start===null&&preview.error&&<p role="status" className="text-sm text-muted-foreground">{preview.error}</p>}
       </fieldset>
