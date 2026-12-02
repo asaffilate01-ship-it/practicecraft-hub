@@ -6,6 +6,7 @@ import {useWorkspaceNavigation} from "@/hooks/useWorkspaceNavigation";
 import {useClientContext} from "@/contexts/ClientContext";
 import {londonAccountingDate} from "@/lib/bookkeepingHandoff";
 import {reportDateRange,invoiceReport,timeReport} from "@/lib/practiceReporting";
+import {FeeAllocationReadiness} from "@/components/reports/FeeAllocationReadiness";
 import {ClientWorkValue} from "@/components/reports/ClientWorkValue";
 import {WorkspacePageHeader} from "@/components/layout/WorkspacePageHeader";
 import {Card,CardContent,CardHeader,CardTitle} from "@/components/ui/card";
@@ -48,7 +49,7 @@ export default function ReportsPage(){
     queryKey:["practice-report-time",...scope,timeAllowed],
     enabled:timeAllowed&&!!range,
     queryFn:async()=>{
-      let q=supabase.from("time_entries").select("client_id,duration_minutes,is_billable,rate_pence,status",{count:"exact"}).eq("tenant_id",tenantId!).gte("date",from).lte("date",to);
+      let q=supabase.from("time_entries").select("id,client_id,task_id,date,duration_minutes,is_billable,rate_pence,status",{count:"exact"}).eq("tenant_id",tenantId!).gte("date",from).lte("date",to);
       if(selectedClientId)q=q.eq("client_id",selectedClientId);
       const {data,error,count}=await q.limit(limit);
       if(error||!data||count!==data.length)throw new Error("Complete time records unavailable. Narrow the reporting range.");
@@ -81,6 +82,7 @@ export default function ReportsPage(){
       </>)}
     </section>}
     {range&&billingAllowed&&timeAllowed&&i&&t&&<ClientWorkValue today={today} clientId={selectedClientId||null} invoices={i.rows} entries={t.rows}/>}
+    {range&&billingAllowed&&timeAllowed&&t&&<FeeAllocationReadiness key={JSON.stringify(scope)} entries={t.rows} clientId={selectedClientId||null}/>}
     <Card><CardContent className="space-y-2 p-4"><h2 className="font-semibold">Reporting limitations</h2><p className="text-sm text-muted-foreground">Actual profitability requires verified costs, fee allocation and a consistent accounting period. WIP requires allocation and write-off records. Forecasting, fee recovery, capacity and compliance reports need separately validated source coverage. No AI or external provider is used for these totals.</p>{!billingAllowed&&!timeAllowed&&<p className="text-sm">Billing or time workspace permission is needed to see the corresponding report.</p>}</CardContent></Card>
   </div>;
 }
