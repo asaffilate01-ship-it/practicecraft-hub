@@ -1,10 +1,11 @@
+import { useState } from "react";
 import { Link, Outlet, useLocation } from "react-router-dom";
 import { useBranding } from "@/portal/branding/BrandingProvider";
 import { useFeatures } from "@/portal/features/FeaturesProvider";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useAuth } from "@/contexts/AuthContext";
 import { buildPortalSession } from "@/portal/auth/session";
-import { ClientSwitcher } from "@/portal/components/ClientSwitcher";
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import {
   Home,
   CalendarClock,
@@ -16,8 +17,7 @@ import {
   Send,
   Settings,
   LogOut,
-  HelpCircle,
-  User,
+  MoreHorizontal,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -43,6 +43,7 @@ function PortalNavLink({ to, label, icon: Icon }: { to: string; label: string; i
   return (
     <Link
       to={to}
+      aria-current={active?"page":undefined}
       className={cn(
         "flex items-center gap-3 px-3 py-2 rounded-lg text-sm transition-colors",
         active
@@ -58,6 +59,7 @@ function PortalNavLink({ to, label, icon: Icon }: { to: string; label: string; i
 
 export function PortalShell() {
   const location = useLocation();
+  const [moreOpen,setMoreOpen]=useState(false);
   const branding = useBranding();
   const features = useFeatures();
   const { role } = usePermissions();
@@ -68,6 +70,9 @@ export function PortalShell() {
     return features[feature] === true;
   }
 
+  const visible=nav.filter(n=>isEnabled(n.feature));
+  const primary=visible.filter(n=>["home","documents","messages","invoices"].includes(n.feature));
+  const extras=visible.filter(n=>!primary.includes(n));
   const initials = session.userName
     .split(" ")
     .map((n) => n[0])
@@ -78,7 +83,7 @@ export function PortalShell() {
   return (
     <div className="flex min-h-screen bg-background">
       {/* Sidebar */}
-      <aside className="hidden md:flex flex-col w-60 bg-sidebar text-sidebar-foreground border-r border-sidebar-border sticky top-0 h-screen">
+      <aside className="hidden lg:flex flex-col w-60 bg-sidebar text-sidebar-foreground border-r border-sidebar-border sticky top-0 h-screen">
         {/* Logo */}
         <div className="flex items-center gap-3 px-4 h-16 border-b border-sidebar-border shrink-0">
           {branding?.logoUrl ? (
@@ -90,14 +95,11 @@ export function PortalShell() {
           )}
         </div>
 
-        {/* Client Switcher */}
-        <div className="py-3">
-          <ClientSwitcher />
-        </div>
+        {/* Client membership is resolved by each protected workspace. */}
 
         {/* Nav */}
         <nav className="flex-1 overflow-y-auto px-2 space-y-0.5">
-          {nav.filter((n) => isEnabled(n.feature)).map((n) => (
+          {visible.map((n) => (
             <PortalNavLink key={n.to} to={n.to} label={n.label} icon={n.icon} />
           ))}
         </nav>
@@ -115,22 +117,19 @@ export function PortalShell() {
       {/* Main content */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Topbar */}
-        <header className="h-14 border-b bg-card flex items-center justify-between px-6 shrink-0 sticky top-0 z-10">
-          <div className="text-sm text-muted-foreground hidden md:block">
+        <header className="h-14 border-b bg-card flex items-center justify-between px-3 sm:px-6 shrink-0 sticky top-0 z-10">
+          <div className="text-sm text-muted-foreground hidden lg:block">
             Welcome back, {session.userName}
           </div>
-          <div className="md:hidden text-sm font-semibold">{branding?.practiceName ?? "Portal"}</div>
+          <div className="lg:hidden truncate text-sm font-semibold">{branding?.practiceName ?? "Portal"}</div>
 
           <div className="flex items-center gap-2">
-            <Button variant="ghost" size="sm">
-              <HelpCircle className="w-4 h-4 mr-1" /> Help
-            </Button>
-            <Button variant="ghost" size="sm" className="gap-2">
+            <div className="flex items-center gap-2">
               <Avatar className="w-7 h-7">
                 <AvatarFallback className="text-xs bg-primary text-primary-foreground">{initials}</AvatarFallback>
               </Avatar>
               <span className="hidden sm:inline text-sm">{session.userName}</span>
-            </Button>
+            </div>
             <Button
               variant="ghost"
               size="icon"
@@ -147,25 +146,24 @@ export function PortalShell() {
         </header>
 
         {/* Page content */}
-        <main className="flex-1 max-w-6xl mx-auto w-full pb-20 md:pb-0">
+        <main className="flex-1 max-w-6xl mx-auto w-full pb-24 lg:pb-0">
           <Outlet />
         </main>
 
-        <nav aria-label="Portal navigation" className="mobile-safe-bottom fixed inset-x-0 bottom-0 z-30 flex items-center overflow-x-auto border-t bg-card px-1 pt-1.5 shadow-[0_-8px_24px_rgba(15,23,42,0.08)] md:hidden">
-          {nav.filter((item) => isEnabled(item.feature)).map((item) => {
-            const active = location.pathname === item.to || location.pathname.startsWith(`${item.to}/`);
-            const Icon = item.icon;
-            return (
-              <Link key={item.to} to={item.to} aria-current={active ? "page" : undefined} className={cn("flex min-w-[72px] flex-1 flex-col items-center gap-1 rounded-lg px-2 py-1.5 text-[10px]", active ? "bg-primary/10 font-semibold text-primary" : "text-muted-foreground")}>
-                <Icon className="h-4 w-4" />
-                <span>{item.label}</span>
-              </Link>
-            );
+        <nav aria-label="Portal navigation" className="mobile-safe-bottom fixed inset-x-0 bottom-0 z-30 flex items-stretch border-t bg-card px-1 pt-1.5 lg:hidden">
+          {primary.map(item=>{
+            const active=location.pathname===item.to||location.pathname.startsWith(item.to+"/");
+            const Icon=item.icon;
+            return <Link key={item.to} to={item.to} aria-current={active?"page":undefined} className={cn("flex min-w-0 min-h-12 flex-1 flex-col items-center justify-center gap-1 rounded-lg px-1 text-[10px]",active?"bg-primary/10 font-semibold text-primary":"text-muted-foreground")}><Icon className="h-5 w-5"/><span>{item.label}</span></Link>;
           })}
+          {extras.length>0&&<Sheet open={moreOpen} onOpenChange={setMoreOpen}>
+            <SheetTrigger asChild><Button variant="ghost" aria-haspopup="dialog" aria-expanded={moreOpen} className="flex h-auto min-h-12 min-w-0 flex-1 flex-col gap-1 px-1 text-[10px]"><MoreHorizontal className="h-5 w-5"/>More</Button></SheetTrigger>
+            <SheetContent side="bottom" className="max-h-[80dvh] overflow-y-auto"><SheetHeader><SheetTitle>More client services</SheetTitle></SheetHeader><div className="mt-4 space-y-1">{extras.map(item=><Link key={item.to} to={item.to} aria-current={location.pathname===item.to?"page":undefined} onClick={()=>setMoreOpen(false)} className="flex min-h-12 items-center gap-3 rounded-lg border p-3 text-sm"><item.icon className="h-5 w-5"/>{item.label}</Link>)}</div><p className="mt-4 text-sm text-muted-foreground">{branding?.supportEmail??"Contact your practice for support"}{branding?.supportPhone&&" · "+branding.supportPhone}</p></SheetContent>
+          </Sheet>}
         </nav>
 
         {/* Footer */}
-        <footer className="border-t bg-card px-6 py-3">
+        <footer className="border-t bg-card px-3 pb-24 pt-3 sm:px-6 lg:pb-3">
           <div className="max-w-6xl mx-auto flex items-center justify-between text-xs text-muted-foreground">
             <span>© {new Date().getFullYear()} {branding?.practiceName ?? "Practice"}</span>
             <div className="flex gap-4">
