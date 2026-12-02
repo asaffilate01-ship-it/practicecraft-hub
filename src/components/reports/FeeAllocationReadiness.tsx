@@ -7,6 +7,7 @@ import {Card,CardContent,CardHeader,CardTitle} from "@/components/ui/card";
 import {Button} from "@/components/ui/button";
 import {Badge} from "@/components/ui/badge";
 import {Link} from "react-router-dom";
+import {FeeAllocationPreview} from "./FeeAllocationPreview";
 
 const labels:Record<FeeReadinessReason,string>={
   approval_required:"Draft — independent review required",
@@ -26,6 +27,7 @@ export function FeeAllocationReadiness({entries,clientId}:{entries:readonly FeeT
   const [expanded,setExpanded]=useState(false);
   const [filter,setFilter]=useState<"review"|"candidate">("review");
   const [visible,setVisible]=useState(25);
+  const [selectedEntry,setSelectedEntry]=useState<string|null>(null);
   const ids=useMemo(()=>Array.from(new Set(entries.filter(e=>e.is_billable&&e.task_id).map(e=>e.task_id!))).sort(),[entries]);
   const q=useQuery({
     queryKey:["fee-allocation-task-evidence",tenantId,user?.id,nav.access.role,clientId,ids,allowed],
@@ -62,6 +64,7 @@ export function FeeAllocationReadiness({entries,clientId}:{entries:readonly FeeT
           <p>Recorded fee value: {row.valuePence===null?"Unavailable":money(row.valuePence)}</p>
           {row.reasons.length?<ul className="list-disc pl-5">{row.reasons.map(reason=><li key={reason}>{labels[reason]}</li>)}</ul>:<p>Recorded evidence checks passed; allocation history and authorisation still required.</p>}
           <p className="break-all text-xs text-muted-foreground">Time reference: {row.entry.id}</p>
+          {row.kind==="candidate"&&row.entry.client_id&&<><Button variant="outline" aria-expanded={selectedEntry===row.entry.id} onClick={()=>setSelectedEntry(v=>v===row.entry.id?null:row.entry.id)}>{selectedEntry===row.entry.id?"Close comparison":"Inspect invoice lines"}</Button>{selectedEntry===row.entry.id&&<FeeAllocationPreview key={row.entry.id} entryId={row.entry.id} clientId={row.entry.client_id}/>}</>}
         </article>)}
         {visible<rows.length&&<Button variant="outline" onClick={()=>setVisible(v=>v+25)}>Show more entries</Button>}
         <Button asChild variant="outline"><Link to="/time">Open own time recording</Link></Button>
