@@ -1,5 +1,7 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import Stripe from "https://esm.sh/stripe@18.5.0";
+import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+import Stripe from "npm:stripe@18.5.0";
+import { payableInvoicePence, assertBoundCheckout, trustedStripeCheckoutUrl, validateSettlement } from "../_shared/stripeSettlement.ts";
+import { requirePermissions, AccessError, roleNames } from "../_shared/access.ts";
 
 type Caller = {
   userId: string;
@@ -69,7 +71,7 @@ function priceIdFor(planCode: "starter" | "pro" | "enterprise"): string | null {
   return null;
 }
 
-async function authenticate(req: Request, admin: ReturnType<typeof createClient>): Promise<Caller> {
+async function authenticate(req: Request, admin: ReturnType<typeof createClient<any>>): Promise<Caller> {
   const authHeader = req.headers.get("authorization");
   const token = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
   if (!token) throw new ResponseError(401, "Authentication required");
@@ -78,16 +80,17 @@ async function authenticate(req: Request, admin: ReturnType<typeof createClient>
   if (authError || !authData.user) throw new ResponseError(401, "Invalid session");
 
   const userId = authData.user.id;
-  const [{ data: profile }, { data: portalUser }] = await Promise.all([
+  const [{ data: profile, error: profileError }, { data: portalUser, error: portalError }] = await Promise.all([
     admin.from("profiles").select("tenant_id").eq("id", userId).maybeSingle(),
     admin
       .from("portal_users")
-      .select("tenant_id,client_id")
+      .select("tenant_id,client_id,portal_role")
       .eq("user_id", userId)
       .eq("status", "active")
       .maybeSingle(),
   ]);
 
+  if (profileError || portalError) throw new ResponseError(403, "Account identity unavailable");
   if (!profile?.tenant_id && !portalUser?.tenant_id) {
     throw new ResponseError(403, "No active practice or portal identity");
   }
@@ -98,16 +101,17 @@ async function authenticate(req: Request, admin: ReturnType<typeof createClient>
   const tenantId = profile?.tenant_id || portalUser!.tenant_id;
   let staffRole: string | null = null;
   if (profile?.tenant_id) {
-    const { data: role } = await admin
+    const { data: role, error: roleError } = await admin
       .from("user_roles")
       .select("role")
       .eq("user_id", userId)
       .eq("tenant_id", tenantId)
-      .limit(1)
       .maybeSingle();
-    staffRole = role?.role || null;
+    if (roleError) throw new ResponseError(403, "Staff membership unavailable");
+    staffRole = role?.role && Object.hasOwn(roleNames,role.role) ? role.role : null;
   }
 
+  if (!staffRole && (!portalUser?.client_id || !["client_admin","client_user"].includes(portalUser.portal_role))) throw new ResponseError(403, "Active client billing identity required");
   return {
     userId,
     tenantId,
@@ -116,18 +120,21 @@ async function authenticate(req: Request, admin: ReturnType<typeof createClient>
   };
 }
 
-async function loadInvoice(admin: ReturnType<typeof createClient>, caller: Caller, invoiceId: string) {
+async function loadInvoice(admin: ReturnType<typeof createClient<any>>, caller: Caller, invoiceId: string) {
   const { data: invoice, error } = await admin
     .from("invoices")
-    .select("id,tenant_id,client_id,invoice_number,total,amount_paid,status,stripe_session_id,clients(legal_name,email)")
+    .select("id,tenant_id,client_id,invoice_number,total,amount_paid,status,stripe_session_id,stripe_payment_intent_id")
     .eq("id", invoiceId)
     .eq("tenant_id", caller.tenantId)
     .maybeSingle();
   if (error || !invoice) throw new ResponseError(404, "Invoice not found");
+  if (!invoice.client_id) throw new ResponseError(403, "Invoice client unavailable");
+  const {data:client,error:clientError}=await admin.from("clients").select("email").eq("id",invoice.client_id).eq("tenant_id",caller.tenantId).maybeSingle();
+  if(clientError||!client)throw new ResponseError(403,"Invoice client unavailable");
   if (caller.portalClientId && invoice.client_id !== caller.portalClientId) {
     throw new ResponseError(403, "Invoice access denied");
   }
-  return invoice;
+  return {...invoice,client_email:client.email};
 }
 
 function requireStaff(caller: Caller): void {
@@ -173,11 +180,12 @@ Deno.serve(async (req: Request) => {
       const priceId = priceIdFor(planCode);
       if (!priceId) throw new ResponseError(503, `Stripe price is not configured for ${planCode}`);
 
-      const { data: tenant } = await admin
+      const { data: tenant, error: tenantError } = await admin
         .from("tenants")
         .select("id,firm_name,stripe_customer_id")
         .eq("id", caller.tenantId)
         .single();
+      if(tenantError||!tenant)throw new ResponseError(503,"Practice billing record unavailable");
       let customerId = tenant.stripe_customer_id;
       if (!customerId) {
         const customer = await stripe.customers.create(
@@ -205,37 +213,28 @@ Deno.serve(async (req: Request) => {
     if (action === "create-invoice-payment") {
       const invoiceId = typeof body.invoiceId === "string" ? body.invoiceId : "";
       if (!invoiceId) throw new ResponseError(400, "invoiceId is required");
+      if (caller.staffRole) await requirePermissions(admin,{tenantId:caller.tenantId,role:caller.staffRole},["billing.view","billing.collect"]);
       const invoice = await loadInvoice(admin, caller, invoiceId);
-      if (["paid", "void", "cancelled"].includes(invoice.status)) {
-        throw new ResponseError(409, "This invoice is not payable");
-      }
-      const outstanding = Number(invoice.total) - Number(invoice.amount_paid || 0);
-      const amountPence = Math.round(outstanding * 100);
-      if (!Number.isSafeInteger(amountPence) || amountPence < 50) {
-        throw new ResponseError(400, "Invoice has no payable balance");
-      }
+      let amountPence:number;
+      try {amountPence=payableInvoicePence(invoice);}catch{throw new ResponseError(409,"Invoice is not payable or its balance is invalid");}
 
       if (invoice.stripe_session_id) {
-        try {
-          const existingSession = await stripe.checkout.sessions.retrieve(invoice.stripe_session_id);
-          if (existingSession.status === "open" && existingSession.url) {
-            return json(req, { url: existingSession.url, sessionId: existingSession.id, reused: true });
-          }
-          if (existingSession.status === "complete") {
-            return json(req, {
-              paid: existingSession.payment_status === "paid",
-              paymentStatus: existingSession.payment_status,
-              sessionId: existingSession.id,
-            }, existingSession.payment_status === "paid" ? 200 : 409);
-          }
-        } catch {
-          // A deleted or inaccessible old test session must not block a fresh,
-          // tenant-authorised checkout attempt.
+        let existingSession:Stripe.Checkout.Session;
+        try {existingSession=await stripe.checkout.sessions.retrieve(invoice.stripe_session_id);}
+        catch {throw new ResponseError(503,"Existing checkout could not be verified; review before retrying");}
+        try {assertBoundCheckout(invoice,existingSession,amountPence);}
+        catch {throw new ResponseError(409,"Existing checkout does not match the current invoice; review before retrying");}
+        if (existingSession.status==="open") {
+          const url=trustedStripeCheckoutUrl(existingSession.url);
+          if(!url)throw new ResponseError(503,"Verified checkout URL unavailable");
+          return json(req,{url,sessionId:existingSession.id,reused:true});
         }
+        if(existingSession.status==="complete")return json(req,{paid:existingSession.payment_status==="paid",paymentStatus:existingSession.payment_status,sessionId:existingSession.id},409);
+        if(existingSession.status!=="expired")throw new ResponseError(409,"Existing checkout status is uncertain");
       }
 
       const session = await stripe.checkout.sessions.create({
-        customer_email: invoice.clients?.email || undefined,
+        customer_email: invoice.client_email || undefined,
         mode: "payment",
         line_items: [{
           price_data: {
@@ -256,13 +255,14 @@ Deno.serve(async (req: Request) => {
         payment_intent_data: { metadata: { invoice_id: invoice.id, tenant_id: caller.tenantId } },
       }, { idempotencyKey: `invoice-${invoice.id}-${amountPence}-${invoice.stripe_session_id || "initial"}` });
 
-      const { error } = await admin
-        .from("invoices")
-        .update({ stripe_checkout_url: session.url, stripe_session_id: session.id, updated_at: new Date().toISOString() })
-        .eq("id", invoice.id)
-        .eq("tenant_id", caller.tenantId);
-      if (error) throw error;
-      return json(req, { url: session.url, sessionId: session.id });
+      const url=trustedStripeCheckoutUrl(session.url);
+      try{assertBoundCheckout({...invoice,stripe_session_id:session.id},session,amountPence);}catch{throw new ResponseError(409,"Created checkout does not match invoice");}
+      if(!url||session.status!=="open")throw new ResponseError(503,"Created checkout is unavailable");
+      let update=admin.from("invoices").update({stripe_checkout_url:url,stripe_session_id:session.id,updated_at:new Date().toISOString()}).eq("id",invoice.id).eq("tenant_id",caller.tenantId).eq("status",invoice.status).eq("total",invoice.total).eq("amount_paid",invoice.amount_paid);
+      update=invoice.stripe_session_id?update.eq("stripe_session_id",invoice.stripe_session_id):update.is("stripe_session_id",null);
+      const {data,error}=await update.select("id");
+      if(error||data?.length!==1)throw new ResponseError(409,"Checkout save not confirmed; refresh before retrying");
+      return json(req,{url,sessionId:session.id});
     }
 
     if (action === "verify-payment") {
@@ -271,12 +271,15 @@ Deno.serve(async (req: Request) => {
       const session = await stripe.checkout.sessions.retrieve(sessionId);
       const invoiceId = session.metadata?.invoice_id;
       if (!invoiceId) throw new ResponseError(404, "Invoice payment session not found");
-      await loadInvoice(admin, caller, invoiceId);
-      return json(req, { paid: session.payment_status === "paid", paymentStatus: session.payment_status });
+      if(caller.staffRole)await requirePermissions(admin,{tenantId:caller.tenantId,role:caller.staffRole},["billing.view"]);
+      const invoice=await loadInvoice(admin, caller, invoiceId);
+      try {if(session.payment_status==="paid")validateSettlement(invoice,session);else assertBoundCheckout(invoice,session,payableInvoicePence(invoice));}catch{throw new ResponseError(409,"Payment session does not match recorded invoice");}
+      return json(req, { paid: session.payment_status === "paid" && invoice.status==="paid", paymentStatus: session.payment_status, recordedStatus:invoice.status });
     }
 
     if (action === "payment-history") {
       requireStaff(caller);
+      await requirePermissions(admin,{tenantId:caller.tenantId,role:caller.staffRole!},["billing.view"]);
       const { data, error } = await admin
         .from("invoices")
         .select("id,invoice_number,total,amount_paid,status,paid_at,payment_method,stripe_payment_intent_id,clients(legal_name)")
@@ -290,11 +293,12 @@ Deno.serve(async (req: Request) => {
 
     if (action === "billing-portal") {
       requireBillingOwner(caller);
-      const { data: tenant } = await admin
+      const { data: tenant, error: tenantError } = await admin
         .from("tenants")
         .select("stripe_customer_id")
         .eq("id", caller.tenantId)
         .single();
+      if(tenantError||!tenant)throw new ResponseError(503,"Practice billing record unavailable");
       if (!tenant.stripe_customer_id) throw new ResponseError(400, "No Stripe customer linked");
       const portalSession = await stripe.billingPortal.sessions.create({
         customer: tenant.stripe_customer_id,
@@ -305,7 +309,7 @@ Deno.serve(async (req: Request) => {
 
     return json(req, { error: "Unknown action" }, 400);
   } catch (error) {
-    if (error instanceof ResponseError) return json(req, { error: error.message }, error.status);
+    if (error instanceof ResponseError || error instanceof AccessError) return json(req, { error: error.message }, error.status);
     const message = error instanceof Error ? error.message : "Payment request failed";
     console.error("Stripe action failed", message);
     return json(req, { error: "Payment request failed" }, 500);
