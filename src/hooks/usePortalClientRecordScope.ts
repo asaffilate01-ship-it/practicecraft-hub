@@ -24,5 +24,5 @@ export function usePortalClientRecordScope(feature: "deadlines" | "submissions" 
   });
   const clientId = eligible && membership.isSuccess && !membership.isError ? resolvePortalClient(membership.data, tenantId, role) : null;
   const allowed = eligible && !!clientId;
-  return { tenantId, clientId, allowed, loading: loading || (eligible && membership.isPending), key: [tenantId, user?.id, role, clientId, allowed] as const, retry: () => void membership.refetch() };
+  return { tenantId, clientId, allowed, loading: loading || (eligible && membership.isPending), key: [tenantId, user?.id, role, clientId, allowed] as const };
 }
