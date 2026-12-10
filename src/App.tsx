@@ -101,7 +101,9 @@ const EmployeePayslips = lazy(() => import("@/pages/employee/EmployeePayslips"))
 // ── Portal shell + pages ────────────────────────────────────
 import { PortalShell } from "@/portal/layout/PortalShell";
 import { BrandingProvider } from "@/portal/branding/BrandingProvider";
-import { FeaturesProvider } from "@/portal/features/FeaturesProvider";
+import { FeaturesProvider, useFeatures } from "@/portal/features/FeaturesProvider";
+import { workspaceAudience, workspaceHome, type WorkspaceAudience } from "@/lib/workspaceAudience";
+import { Button } from "@/components/ui/button";
 const PortalHomePage = lazy(() => import("@/pages/portal/PortalHomePage"));
 const PortalDeadlinesPage = lazy(() => import("@/pages/portal/PortalDeadlinesPage"));
 const PortalDocumentsPage = lazy(() => import("@/pages/portal/PortalDocumentsPage"));
@@ -145,36 +147,55 @@ function PublicRoute({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
-/** Wraps portal routes — redirects staff users to the practice dashboard */
-function PortalRoute({ children }: { children: React.ReactNode }) {
+function WorkspaceUnavailable() {
+  const { signOut } = useAuth();
   return (
-    <ProtectedRoute>
-      <PortalRouteGuard>{children}</PortalRouteGuard>
-    </ProtectedRoute>
+    <main className="flex min-h-screen items-center justify-center bg-background p-6">
+      <section className="w-full max-w-md space-y-4 rounded-xl border bg-card p-6" aria-labelledby="workspace-unavailable-title">
+        <h1 id="workspace-unavailable-title" className="text-xl font-semibold">Workspace access unavailable</h1>
+        <p role="status" className="text-sm text-muted-foreground">We could not confirm your practice membership and role. Retry or contact your practice administrator.</p>
+        <div className="flex flex-wrap gap-2">
+          <Button className="min-h-11" onClick={() => window.location.reload()}>Retry access check</Button>
+          <Button variant="outline" className="min-h-11" onClick={() => void signOut()}>Sign out</Button>
+        </div>
+      </section>
+    </main>
   );
 }
 
-function PortalRouteGuard({ children }: { children: React.ReactNode }) {
-  const { userKind, role, loading } = usePermissions();
-  if (loading) {
-    return <RouteLoadingState />;
-  }
-  // Staff users should not access portal routes
-  if (userKind === "staff") return <Navigate to="/" replace />;
-  if (role === "employee") return <Navigate to="/employee" replace />;
-  return <>{children}</>;
+/** Never mount a workspace for an unresolved or mismatched identity. */
+function AudienceGuard({ audience, children }: { audience: Exclude<WorkspaceAudience, "unavailable">; children: React.ReactNode }) {
+  const identity = usePermissions();
+  if (identity.loading) return <RouteLoadingState />;
+  const resolved = workspaceAudience(identity);
+  if (resolved === audience) return <>{children}</>;
+  const home = workspaceHome(resolved);
+  return home ? <Navigate to={home} replace /> : <WorkspaceUnavailable />;
 }
 
-/** Prevent portal identities from opening the unscoped practice dashboard. */
+function PortalRoute({ children }: { children: React.ReactNode }) {
+  return <ProtectedRoute><AudienceGuard audience="client">{children}</AudienceGuard></ProtectedRoute>;
+}
+
 function StaffRoute({ children }: { children: React.ReactNode }) {
-  const { userKind, role, loading } = usePermissions();
-  if (loading) {
-    return <RouteLoadingState />;
-  }
-  if (userKind === "portal") {
-    return <Navigate to={role === "employee" ? "/employee" : "/portal"} replace />;
-  }
-  return <>{children}</>;
+  return <AudienceGuard audience="staff">{children}</AudienceGuard>;
+}
+
+function EmployeeRoute({ children }: { children: React.ReactNode }) {
+  return <ProtectedRoute><AudienceGuard audience="employee">{children}</AudienceGuard></ProtectedRoute>;
+}
+
+/** Optional portal routes also enforce the recorded feature, not only navigation visibility. */
+function PortalFeatureRoute({ feature, children }: { feature: string; children: React.ReactNode }) {
+  const features = useFeatures();
+  if (features[feature] === true) return <>{children}</>;
+  return (
+    <section className="m-3 space-y-3 rounded-xl border p-4 sm:m-6" aria-label="Portal feature access">
+      <h1 className="text-lg font-semibold">Feature access not confirmed</h1>
+      <p role="status" className="text-sm text-muted-foreground">This feature is not currently confirmed for your workspace. Contact your practice if you expect access.</p>
+      <Button variant="outline" className="min-h-11" onClick={() => window.location.reload()}>Retry access check</Button>
+    </section>
+  );
 }
 
 /** Helper to wrap a page in AppLayout + PermissionGuard */
@@ -377,17 +398,17 @@ const AppRoutes = () => (
       <Route path="documents" element={<PortalDocumentsPage />} />
       <Route path="messages" element={<PortalMessagesPage />} />
       <Route path="messages/:threadId" element={<PortalMessageThreadPage />} />
-      <Route path="invoices" element={<PortalInvoicesPage />} />
-      <Route path="invoices/:invoiceId" element={<PortalInvoiceDetailPage />} />
-      <Route path="vat" element={<PortalVatPage />} />
-      <Route path="payslips" element={<PortalPayslipsPage />} />
-      <Route path="submissions" element={<PortalSubmissionsPage />} />
+      <Route path="invoices" element={<PortalFeatureRoute feature="invoices"><PortalInvoicesPage /></PortalFeatureRoute>} />
+      <Route path="invoices/:invoiceId" element={<PortalFeatureRoute feature="invoices"><PortalInvoiceDetailPage /></PortalFeatureRoute>} />
+      <Route path="vat" element={<PortalFeatureRoute feature="vat"><PortalVatPage /></PortalFeatureRoute>} />
+      <Route path="payslips" element={<PortalFeatureRoute feature="payslips"><PortalPayslipsPage /></PortalFeatureRoute>} />
+      <Route path="submissions" element={<PortalFeatureRoute feature="submissions"><PortalSubmissionsPage /></PortalFeatureRoute>} />
       <Route path="settings" element={<PortalSettingsPage />} />
     </Route>
 
     {/* ── Employee Portal (aud=employee) ───────────────── */}
-    <Route path="/employee" element={<ProtectedRoute><EmployeePayslips /></ProtectedRoute>} />
-    <Route path="/employee/*" element={<ProtectedRoute><EmployeePayslips /></ProtectedRoute>} />
+    <Route path="/employee" element={<EmployeeRoute><EmployeePayslips /></EmployeeRoute>} />
+    <Route path="/employee/*" element={<EmployeeRoute><EmployeePayslips /></EmployeeRoute>} />
 
     {/* ── Catch-all ────────────────────────────────────── */}
     <Route path="*" element={<NotFound />} />
