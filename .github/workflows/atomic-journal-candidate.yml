@@ -1,0 +1,32 @@
+name: Atomic journal candidate (isolated)
+on:
+  pull_request:
+    paths:
+      - 'database-candidates/atomic-journal-draft*.sql'
+      - '.github/workflows/atomic-journal-candidate.yml'
+permissions:
+  contents: read
+concurrency:
+  group: atomic-journal-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 2.122.0
+      - name: Generate disposable local migration
+        run: |
+          supabase migration new atomic_journal_draft_candidate
+          migration="$(find supabase/migrations -maxdepth 1 -name '*_atomic_journal_draft_candidate.sql')"
+          test -n "$migration" && test -f "$migration"
+          cp database-candidates/atomic-journal-draft.sql "$migration"
+          cp database-candidates/atomic-journal-draft-test.sql supabase/tests/atomic_journal_draft_candidate.sql
+      - name: Test isolated migration chain and database regressions
+        run: |
+          supabase start
+          supabase db reset --local
+          supabase test db

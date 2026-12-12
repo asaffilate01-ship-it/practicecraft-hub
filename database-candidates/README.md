@@ -1,0 +1,7 @@
+# Atomic journal draft candidate — P2
+
+This source is intentionally outside the deployable migration directory. CI uses the pinned Supabase CLI to generate a **disposable local** migration and runs the existing database regression suite plus 12 candidate assertions. No production credentials are required or used. Do not copy to production.
+
+The candidate adds an invoker-rights draft-only transaction, server-derived tenant/actor, explicit ledger-edit permission, independent client/account lineage, one open period, bounded exact-pence lines, all-or-nothing insert and duplicate draft ID rejection. A duplicate ID produces an error rather than implying success. It does not post or accept an arbitrary tenant ID. The existing UI is unchanged.
+
+Before integration: verify live target migrations and grants, review all journal read/write policies including legacy direct table writes, enforce posted immutability and period lifecycle across *all* existing posting paths, test client assignments, overlapping/locked periods, concurrency and connection loss, add idempotent exact recovery, and approve the generated migration through the normal deployment process. Use the real TaxLounge project, not the unrelated Dishbee project. Then regenerate database types and wire both manual and quick-entry UI to the atomic RPC with a stable request ID; no fallback to two separate writes. This draft does not close P2 or make the current ledger production safe.
