@@ -2,6 +2,8 @@ import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
+import { PORTAL_INVOICE_STATUSES } from "@/lib/portalInvoice";
+import { useFeatures } from "@/portal/features/FeaturesProvider";
 import { OPEN_REQUEST_STATUSES } from "@/lib/documentRequestFlow";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -15,6 +17,7 @@ import {
 
 export default function PortalHomePage() {
   const branding = useBranding();
+  const features=useFeatures();
   const { user } = useAuth();
 
   // Get portal user's client + tenant
@@ -60,19 +63,20 @@ export default function PortalHomePage() {
 
   // Recent invoices
   const invoicesQuery = useQuery({
-    queryKey: ["home-portal-invoices-summary", tenantId, clientId, user?.id, allowed],
+    queryKey: ["home-portal-invoices-summary", tenantId, clientId, user?.id, allowed,features.invoices],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("invoices")
         .select("id, invoice_number, total, status, due_date, issue_date")
         .eq("tenant_id", tenantId!)
         .eq("client_id", clientId!)
+        .in("status",PORTAL_INVOICE_STATUSES)
         .order("issue_date", { ascending: false })
         .limit(5);
       if (error) throw error;
       return data;
     },
-    enabled: allowed,
+    enabled: allowed&&features.invoices===true,
   });
 
   // Document requests awaiting client
@@ -111,20 +115,20 @@ export default function PortalHomePage() {
   });
 
   const totals = useQuery({
-    queryKey: ["portal-home-totals", tenantId, clientId, user?.id, allowed],
+    queryKey: ["portal-home-totals", tenantId, clientId, user?.id, allowed,features.invoices],
     enabled: allowed,
     queryFn: async () => {
       const [tasks, docs, bills] = await Promise.all([
         supabase.from("tasks").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).eq("client_id", clientId!).in("status", ["todo", "in_progress", "awaiting_client"]).not("due_date", "is", null),
         supabase.from("document_requests").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).eq("client_id", clientId!).in("status", OPEN_REQUEST_STATUSES),
-        supabase.from("invoices").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).eq("client_id", clientId!).in("status", ["issued", "overdue"]),
+        features.invoices===true?supabase.from("invoices").select("id", { count: "exact", head: true }).eq("tenant_id", tenantId!).eq("client_id", clientId!).in("status", ["sent", "overdue","partially_paid"]):Promise.resolve({count:0,error:null}),
       ]);
       for (const result of [tasks, docs, bills]) if (result.error || result.count == null) throw new Error("Dashboard counts unavailable");
       return { deadlines: tasks.count, documents: docs.count, invoices: bills.count };
     },
   });
   const deadlines = deadlinesQuery.isError ? [] : deadlinesQuery.data ?? [];
-  const invoices = invoicesQuery.isError ? [] : invoicesQuery.data ?? [];
+  const invoices = features.invoices!==true||invoicesQuery.isError ? [] : invoicesQuery.data ?? [];
   const docRequests = docRequestsQuery.isError ? [] : docRequestsQuery.data ?? [];
   const threads = threadsQuery.isError ? [] : threadsQuery.data ?? [];
   const queries = [deadlinesQuery, invoicesQuery, docRequestsQuery, threadsQuery, totals];
@@ -185,17 +189,17 @@ export default function PortalHomePage() {
             </div>
           </CardContent>
         </Card>
-        <Card>
+        {features.invoices===true&&<Card>
           <CardContent className="p-4 flex items-start gap-3">
             <div className="w-8 h-8 rounded-lg bg-destructive/10 flex items-center justify-center shrink-0">
               <AlertTriangle className="w-4 h-4 text-destructive" />
             </div>
             <div>
-              <div className="text-xs text-muted-foreground">Issued / overdue invoices</div>
+              <div className="text-xs text-muted-foreground">Open-status invoices</div>
               <div className="text-2xl font-semibold">{unpaidInvoices}</div>
             </div>
           </CardContent>
-        </Card>
+        </Card>}
       </div>
 
       <Card className="workspace-panel">
@@ -267,7 +271,7 @@ export default function PortalHomePage() {
         </Card>
 
         {/* Recent invoices */}
-        <Card>
+        {features.invoices===true&&<Card>
           <CardContent className="p-0">
             <div className="px-4 py-3 border-b flex items-center justify-between">
               <span className="text-sm font-semibold">Recent invoices</span>
@@ -299,7 +303,7 @@ export default function PortalHomePage() {
               </>
             )}
           </CardContent>
-        </Card>
+        </Card>}
       </div>
 
       {/* Recent messages */}
