@@ -48,8 +48,8 @@ export function FinancialEventPreflight() {
       </div>
     </div>
     {busy && <p role="status" className="text-sm">Checking file locally…</p>}
-    {result && !result.ok && <div role="alert" className="rounded-lg border border-destructive/40 p-3 text-sm text-destructive">{result.errors.join(" ")}</div>}
-    {result?.ok && <div className="space-y-3">
+    {result && result.ok === false && <div role="alert" className="rounded-lg border border-destructive/40 p-3 text-sm text-destructive">{result.errors.join(" ")}</div>}
+    {result?.ok === true && <div className="space-y-3">
       <p role="status" className="text-sm font-medium">{result.count} events passed local format checks · {result.source} · {result.first_date} to {result.last_date}</p>
       <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">{financialKinds.map(kind => <article key={kind} className="min-w-0 rounded-lg border p-3"><h3 className="text-sm font-medium">{labels[kind]}</h3><p className="mt-1 text-lg font-semibold tabular-nums break-all">{gbp.format(result.summary[kind].gross_minor / 100)}</p><p className="text-xs text-muted-foreground">{result.summary[kind].count} events · reported gross</p></article>)}</div>
       <p className="text-xs text-muted-foreground">These categories are separate source totals, not net revenue or a reconciled balance. Nothing has been posted.</p>
