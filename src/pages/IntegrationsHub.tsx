@@ -1,3 +1,4 @@
+import { PortfolioConnectionReadiness } from "@/components/PortfolioConnectionReadiness";
 import { FactoryConnectionPanel } from "@/components/intelligence/FactoryConnectionPanel";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
@@ -54,6 +55,7 @@ export default function IntegrationsHub() {
         </div>
       </section>
       <FactoryConnectionPanel />
+      <PortfolioConnectionReadiness />
     </div>
   );
 }
