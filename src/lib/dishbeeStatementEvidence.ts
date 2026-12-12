@@ -9,7 +9,7 @@ export type StatementEvidence = { ok: true; snapshot: string; limited: boolean; 
 function fail(error: string): StatementEvidence { return { ok: false, error }; }
 function split(line: string): string[] | null {
   if (!quotedRow.test(line)) return null;
-  return Array.from(line.matchAll(/"((?:[^"\r\n]|"")*)"/g), match => match[1].replaceAll('""','"'));
+  return Array.from(line.matchAll(/"((?:[^"\r\n]|"")*)"/g), match => match[1].replace(/""/g,'"'));
 }
 function validDate(date: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(date) && !date.startsWith("0000") && Number.isFinite(Date.parse(date)) && new Date(date).toISOString().slice(0,10) === date;
