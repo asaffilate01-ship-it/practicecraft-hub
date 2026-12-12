@@ -4,6 +4,11 @@ on:
     paths:
       - 'database-candidates/atomic-journal-draft*.sql'
       - '.github/workflows/atomic-journal-candidate.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'database-candidates/atomic-journal-draft*.sql'
+      - '.github/workflows/atomic-journal-candidate.yml'
 permissions:
   contents: read
 concurrency:
