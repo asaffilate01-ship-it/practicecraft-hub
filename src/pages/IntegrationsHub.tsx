@@ -1,3 +1,4 @@
+import { FinancialEventPreflight } from "@/components/FinancialEventPreflight";
 import { PortfolioConnectionReadiness } from "@/components/PortfolioConnectionReadiness";
 import { FactoryConnectionPanel } from "@/components/intelligence/FactoryConnectionPanel";
 import { useQuery } from "@tanstack/react-query";
@@ -56,6 +57,7 @@ export default function IntegrationsHub() {
       </section>
       <FactoryConnectionPanel />
       <PortfolioConnectionReadiness />
+      <FinancialEventPreflight key={String(nav.tenantId) + ":" + String(nav.user?.id)} />
     </div>
   );
 }
