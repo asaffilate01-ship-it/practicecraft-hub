@@ -14,14 +14,17 @@ import { FolderOpen, Upload, FileText, Download, Camera } from "lucide-react";
 import { toast } from "sonner";
 import { evidenceCategories, evidenceCategory, evidenceFilename, validateEvidenceBatch, type EvidenceCategory } from "@/lib/clientEvidence";
 import { OPEN_REQUEST_STATUSES, acceptsRequestCategory, requestCategoryLabel, linkedEvidenceCategory, safeClientDocumentPath } from "@/lib/documentRequestFlow";
+import { preflightEvidence, matchesUploadRecord, type UploadReference } from "@/lib/evidencePreflight";
+import { useFeatures } from "@/portal/features/FeaturesProvider";
 import { WorkspacePageHeader } from "@/components/layout/WorkspacePageHeader";
 
-type Outcome = { name: string; status: "received" | "check" | "not attempted"; detail?: string };
+type Outcome = { reference?: UploadReference; name: string; status: "received" | "check" | "not attempted"; detail?: string };
 
 export default function PortalDocumentsPage() {
   const { user } = useAuth();
+  const features=useFeatures();
   const { tenantId, userKind, role, loading, can } = usePermissions();
-  const allowed = !!user && !!tenantId && !loading && userKind === "portal" && ["client_admin", "client_user"].includes(role ?? "") && can("documents", "view");
+  const allowed = !!user && !!tenantId && !loading && userKind === "portal" && ["client_admin", "client_user"].includes(role ?? "") && can("documents", "view") && features.documents===true;
   const mayUpload = allowed && can("documents", "upload");
   const qc = useQueryClient();
   const [params] = useSearchParams();
@@ -32,6 +35,7 @@ export default function PortalDocumentsPage() {
   const [search, setSearch] = useState("");
   const [busy, setBusy] = useState(false);
   const [reconcile, setReconcile] = useState(false);
+  const [checking,setChecking]=useState(false);
   const sending = useRef(false);
   const input = useRef<HTMLInputElement>(null);
   const camera = useRef<HTMLInputElement>(null);
@@ -47,24 +51,27 @@ export default function PortalDocumentsPage() {
     },
   });
   const clientId = allowed && membership.isSuccess && !membership.isError ? membership.data.client_id : null;
-  const scope = mayUpload && clientId ? `${tenantId}:${clientId}:${user?.id}` : "";
+  const scope = mayUpload && clientId ? `${tenantId}:${clientId}:${user?.id}:${role}` : "";
   const scopeRef = useRef(scope);
   useEffect(() => {
     scopeRef.current = scope;
     setFiles([]);
     setOutcomes([]);
     setReconcile(false);
+    setSearch("");
+    setCategory(evidenceCategory(params.get("category")??"receipt").id);
+    setRequestId(params.get("request")??"none");
     if (input.current) input.current.value = "";
     if (camera.current) camera.current.value = "";
     return () => { scopeRef.current = ""; };
   }, [scope]);
   const ready = allowed && !!clientId;
-  const readScope=ready?`${tenantId}:${clientId}:${user?.id}`:"";
+  const readScope=ready?`${tenantId}:${clientId}:${user?.id}:${role}`:"";
   const readScopeRef=useRef(readScope);
   useEffect(()=>{readScopeRef.current=readScope;return()=>{readScopeRef.current="";};},[readScope]);
 
   const documents = useQuery({
-    queryKey: ["portal-documents", tenantId, clientId, user?.id, ready],
+    queryKey: ["portal-documents", tenantId, clientId, user?.id, role, ready],
     enabled: ready,
     queryFn: async () => {
       const { data, error } = await supabase.from("documents")
@@ -75,7 +82,7 @@ export default function PortalDocumentsPage() {
     },
   });
   const requests = useQuery({
-    queryKey: ["portal-evidence-requests", tenantId, clientId, user?.id, ready],
+    queryKey: ["portal-evidence-requests", tenantId, clientId, user?.id, role, ready],
     enabled: ready,
     queryFn: async () => {
       const { data, error } = await supabase.from("document_requests").select("id, title, description, due_date, document_types")
@@ -107,14 +114,14 @@ export default function PortalDocumentsPage() {
 
   const upload = async () => {
     if (!scope || scopeRef.current !== scope || !mayUpload || !validRequest || !validCategory || reconcile || sending.current || !files.length || !clientId || !user || !tenantId) return;
-    let batch: ReturnType<typeof validateEvidenceBatch>;
-    try { batch = validateEvidenceBatch(files); } catch (error) { toast.error((error as Error).message); return; }
     sending.current = true;
     setBusy(true);
     setOutcomes([]);
     const results: Outcome[] = [];
     let stopped = false;
     try {
+      const batch=await preflightEvidence(files);
+      if(scopeRef.current!==scope)throw new Error("Client workspace changed");
       const auth = await supabase.auth.getUser();
       if (auth.error || auth.data.user?.id !== user.id || scopeRef.current !== scope) throw new Error("Your session changed. Sign in again.");
       const active = await supabase.from("portal_users").select("client_id, tenant_id, portal_role").eq("user_id", user.id)
@@ -131,6 +138,7 @@ export default function PortalDocumentsPage() {
         if (stopped || scopeRef.current !== scope) { results.push({ name: file.name, status: "not attempted" }); continue; }
         const id = crypto.randomUUID();
         const storagePath = `${tenantId}/${clientId}/portal/${chosen.id}/${id}_${evidenceFilename(file.name)}`;
+        const reference:UploadReference={id,storage_path:storagePath,filename:file.name,size_bytes:file.size,mime_type:batch[i].mime,request_id:requestId==="none"?null:requestId,document_type:chosen.type,folder_path:`/portal/${chosen.id}`};
         try {
           const stored = await supabase.storage.from("client-documents").upload(storagePath, file, { contentType: batch[i].mime, upsert: false });
           if (stored.error) throw stored.error;
@@ -141,11 +149,11 @@ export default function PortalDocumentsPage() {
             document_type: chosen.type, status: "pending", folder_path: `/portal/${chosen.id}`,
             request_id: requestId === "none" ? null : requestId,
           }).select("id").single();
-          if (saved.error || !saved.data) throw saved.error ?? new Error("Upload record not confirmed");
-          results.push({ name: file.name, status: "received" });
+          if (saved.error || saved.data?.id!==id) throw saved.error ?? new Error("Upload record not confirmed");
+          results.push({ name: file.name, status: "received", reference });
         } catch {
           stopped = true;
-          results.push({ name: file.name, status: "check", detail: "Save could not be confirmed. Check with your practice before resending." });
+          results.push({ name: file.name, reference, status: "check", detail: "Save could not be confirmed. Check with your practice before resending." });
         }
         if (scopeRef.current === scope) setOutcomes([...results]);
       }
@@ -164,6 +172,29 @@ export default function PortalDocumentsPage() {
       setBusy(false);
       await refresh();
     }
+  };
+  const checkOriginal=async()=>{
+    if(!scope||scopeRef.current!==scope||!reconcile||checking||sending.current||!user||!tenantId||!clientId)return;
+    setChecking(true);
+    try{
+      const identity=await supabase.auth.getUser();
+      if(identity.error||identity.data.user?.id!==user.id||scopeRef.current!==scope)throw new Error("Session changed");
+      const active=await supabase.from("portal_users").select("id").eq("user_id",user.id).eq("tenant_id",tenantId).eq("client_id",clientId).eq("portal_role",role!).eq("status","active").single();
+      if(active.error||!active.data||scopeRef.current!==scope)throw new Error("Client access unavailable");
+      const updated:Outcome[]=[];
+      for(const outcome of outcomes){
+        if(outcome.status!=="check"||!outcome.reference){updated.push(outcome);continue;}
+        const record=await supabase.from("documents").select("id,storage_path,filename,size_bytes,mime_type,request_id,document_type,folder_path").eq("tenant_id",tenantId).eq("client_id",clientId).eq("uploaded_by_user_id",user.id).eq("id",outcome.reference.id).maybeSingle();
+        if(scopeRef.current!==scope)return;
+        if(!record.error&&matchesUploadRecord(outcome.reference,record.data))updated.push({...outcome,status:"received",detail:"Original document metadata confirmed. File contents have not been independently checked."});
+        else updated.push({...outcome,detail:"Original save remains uncertain. Contact your practice using the reference below."});
+      }
+      if(scopeRef.current!==scope)return;
+      setOutcomes(updated);
+      setReconcile(updated.some(o=>o.status==="check"));
+      await refresh();
+    }catch(error){if(scopeRef.current===scope)toast.error((error as Error).message);}
+    finally{setChecking(false);}
   };
   const rows = (documents.isSuccess && !documents.isError ? documents.data : []).filter(d => d.filename.toLowerCase().includes(search.toLowerCase()));
   const download = async (doc: typeof rows[number]) => {
@@ -192,17 +223,17 @@ export default function PortalDocumentsPage() {
             {validRequest&&!validCategory&&<p role="alert" className="text-sm text-destructive">Select a requested category, or ask your practice to clarify an unmapped requirement.</p>}
           </div>
         </CardContent></Card>
-      <Card className="workspace-panel"><CardHeader><CardTitle className="text-base">2. Add your files</CardTitle><CardDescription>Up to 10 files, 20 MB each. PDF, JPG, PNG, WebP, CSV, Excel and Word.</CardDescription></CardHeader>
+      <Card className="workspace-panel"><CardHeader><CardTitle className="text-base">2. Add your files</CardTitle><CardDescription>Up to 10 files, 20 MB each. PDF, JPG, PNG, WebP, CSV (UTF-8 or compatible text), Excel and Word.</CardDescription></CardHeader>
         <CardContent className="space-y-4">
           <div className="rounded-xl border border-dashed p-4"><Label htmlFor="evidence-files">Select documents</Label><Input id="evidence-files" ref={input} type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.webp,.csv,.xls,.xlsx,.doc,.docx" disabled={busy || reconcile || !mayUpload} onChange={e => chooseFiles(e.target.files)} className="mt-2" />
             <input ref={camera} type="file" accept="image/jpeg,image/png,image/webp" capture="environment" className="sr-only" aria-label="Take receipt photo" disabled={busy || reconcile || !mayUpload} onChange={e => { setCategory("receipt"); chooseFiles(e.target.files); }} />
             <Button type="button" variant="outline" className="mt-3 min-h-11 gap-2" disabled={busy || reconcile || !mayUpload} onClick={() => camera.current?.click()}><Camera className="h-4 w-4" /> Take a receipt photo</Button>
           </div>
           {files.length > 0 && <div className="space-y-2 text-sm">{files.map((file, i) => <div key={i} className="break-all rounded border p-2">{file.name}</div>)}</div>}
-          {outcomes.length > 0 && <div role="status" className="space-y-2 text-sm">{outcomes.map((outcome,i) => <div key={i} className="rounded border p-2"><div className="break-all">{outcome.name}</div><Badge variant={outcome.status === "check" ? "destructive" : "secondary"}>{outcome.status}</Badge>{outcome.detail && <p className="text-xs text-muted-foreground">{outcome.detail}</p>}</div>)}</div>}
-          {reconcile && <p role="alert" className="text-sm text-destructive">An upload was not confirmed. Check the received list and contact your practice before resending. Refresh the workspace only after reconciliation.</p>}
+          {outcomes.length > 0 && <div role="status" className="space-y-2 text-sm">{outcomes.map((outcome,i) => <div key={i} className="rounded border p-2"><div className="break-all">{outcome.name}</div><Badge variant={outcome.status === "check" ? "destructive" : "secondary"}>{outcome.status}</Badge>{outcome.detail && <p className="text-xs text-muted-foreground">{outcome.detail}</p>}{outcome.reference&&<p className="break-all text-xs text-muted-foreground">Reference: {outcome.reference.id}</p>}</div>)}</div>}
+          {reconcile && <div role="alert" className="space-y-2 text-sm"><p>An upload was not confirmed. Check the original reference before resending. This checks metadata only, not stored file integrity.</p><Button variant="outline" disabled={checking||busy} onClick={()=>void checkOriginal()}>{checking?"Checking…":"Check original upload"}</Button></div>}
           <Button className="min-h-11 w-full gap-2" disabled={busy || reconcile || !mayUpload || !validRequest || !validCategory || files.length === 0} onClick={() => void upload()}><Upload className="h-4 w-4" />{busy ? "Sending documents…" : `Send ${files.length || ""} documents`}</Button>
-          <p className="text-xs text-muted-foreground">Your files are evidence, not accounting entries. Requests are not automatically marked complete.</p>
+          <p className="text-xs text-muted-foreground">Files undergo local format and exact within-batch duplicate checks, not malware scanning. Your files remain evidence; requests are not automatically completed.</p>
         </CardContent></Card>
     </div>
     <Card className="workspace-panel"><CardHeader><CardTitle className="text-base">Outstanding requests</CardTitle><CardDescription>What your accountant still needs. Up to 100 visible requests.</CardDescription></CardHeader><CardContent className="space-y-2">
