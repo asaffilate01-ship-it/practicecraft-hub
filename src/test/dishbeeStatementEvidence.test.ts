@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { inspectDishbeeStatement, statementHeader } from "@/lib/dishbeeStatementEvidence";
 const id=(n:number)=>"c3000000-0000-4000-8000-"+String(n).padStart(12,"0");
 const base=["recorded_calculation_not_payout",id(2),id(3),id(1),"2026-12-09T12:00:00.000Z","false",id(4),"2026-11-01","2026-11-30","GBP","10000","800","200","9000","9900","calculation_reconciles"];
-const csv=(rows:readonly string[][])=>[statementHeader,...rows].map(row=>row.map(value=>'"'+value.replaceAll('"','""')+'"').join(",")).join("\r\n")+"\r\n";
+const csv=(rows:readonly string[][])=>[statementHeader,...rows].map(row=>row.map(value=>'"'+value.replace(/"/g,'""')+'"').join(",")).join("\r\n")+"\r\n";
 const changed=(index:number,value:string)=>base.map((cell,i)=>i===index?value:cell);
 describe("Dishbee statement review evidence",()=>{
   it("reads the existing all-quoted Dishbee export and preserves company scope",()=>{
