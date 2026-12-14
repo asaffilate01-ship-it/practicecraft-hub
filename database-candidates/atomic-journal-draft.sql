@@ -15,6 +15,7 @@ DECLARE
  v_total_credit numeric := 0;
  v_period_count integer := 0;
  v_period record;
+ v_existing public.journal_entries%ROWTYPE;
 BEGIN
  IF v_actor IS NULL THEN RAISE EXCEPTION 'Journal draft permission required' USING ERRCODE='42501'; END IF;
  v_tenant := public.get_user_tenant_id(v_actor);
@@ -64,7 +65,26 @@ BEGIN
    v_total_credit := v_total_credit+v_credit;
  END LOOP;
  IF v_total_debit=0 OR v_total_debit<>v_total_credit THEN RAISE EXCEPTION 'Journal must balance' USING ERRCODE='22023'; END IF;
- -- Same request ID cannot create a second draft. Never silently overwrite a prior request.
+ -- Serialise retries of the same request ID. A matching unposted draft is a
+ -- confirmation only; differences, partial drafts or posted records never overwrite.
+ PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_draft_id::text,0));
+ SELECT * INTO v_existing FROM public.journal_entries j WHERE j.id=p_draft_id AND j.tenant_id=v_tenant FOR SHARE;
+ IF FOUND THEN
+   IF v_existing.created_by IS DISTINCT FROM v_actor OR v_existing.client_id IS DISTINCT FROM p_client_id
+      OR v_existing.entry_date IS DISTINCT FROM p_date OR v_existing.reference IS DISTINCT FROM nullif(btrim(p_reference),'')
+      OR v_existing.narration IS DISTINCT FROM nullif(btrim(p_narration),'') OR v_existing.is_posted IS DISTINCT FROM false
+      OR EXISTS (
+        (SELECT l.account_id,l.debit*100,l.credit*100,l.description FROM public.journal_lines l WHERE l.journal_entry_id=p_draft_id
+         EXCEPT ALL
+         SELECT (value->>'account_id')::uuid,(value->>'debit_pence')::numeric,(value->>'credit_pence')::numeric,nullif(btrim(value->>'description'),'') FROM jsonb_array_elements(p_lines))
+        UNION ALL
+        (SELECT (value->>'account_id')::uuid,(value->>'debit_pence')::numeric,(value->>'credit_pence')::numeric,nullif(btrim(value->>'description'),'') FROM jsonb_array_elements(p_lines)
+         EXCEPT ALL
+         SELECT l.account_id,l.debit*100,l.credit*100,l.description FROM public.journal_lines l WHERE l.journal_entry_id=p_draft_id)
+      ) THEN RAISE EXCEPTION 'Draft identifier requires independent reconciliation' USING ERRCODE='23505'; END IF;
+   RETURN p_draft_id;
+ END IF;
+ -- No visible matching draft. The primary key rejects conflicting concurrent or foreign IDs.
  INSERT INTO public.journal_entries(id,tenant_id,client_id,entry_date,reference,narration,created_by,is_posted)
  VALUES(p_draft_id,v_tenant,p_client_id,p_date,nullif(btrim(p_reference),''),nullif(btrim(p_narration),''),v_actor,false);
  INSERT INTO public.journal_lines(journal_entry_id,account_id,debit,credit,description)
