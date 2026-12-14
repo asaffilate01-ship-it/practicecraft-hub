@@ -19,7 +19,7 @@ export function JournalEvidenceReview({journalId,clientId,onClose}:{journalId:st
    await confirmIdentity();
    const header=await supabase.from("journal_entries").select("id,tenant_id,client_id,entry_date,reference,is_posted,updated_at").eq("id",journalId).eq("tenant_id",tenantId).eq("client_id",clientId).single();
    if(header.error||!header.data)throw Error("Journal header unavailable");
-   const lines=await supabase.from("journal_lines").select("id,journal_entry_id,account_id,debit,credit,chart_of_accounts(id,tenant_id,code,name)",{count:"exact"}).eq("journal_entry_id",journalId).order("id").limit(JOURNAL_REVIEW_LIMIT);
+   const lines=await supabase.from("journal_lines").select("id,journal_entry_id,account_id,debit,credit,chart_of_accounts(id,tenant_id,code,name),journal_entries!inner(tenant_id,client_id)",{count:"exact"}).eq("journal_entry_id",journalId).eq("journal_entries.tenant_id",tenantId).eq("journal_entries.client_id",clientId).order("id").limit(JOURNAL_REVIEW_LIMIT);
    if(lines.error)throw Error("Journal lines unavailable");
    const checked=await supabase.from("journal_entries").select("id,tenant_id,client_id,entry_date,reference,is_posted,updated_at").eq("id",journalId).eq("tenant_id",tenantId).eq("client_id",clientId).single();
    await confirmIdentity();
