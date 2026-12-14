@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import { usePermissions } from "@/hooks/usePermissions";
-import { inspectQuickEntryLines } from "@/lib/quickEntry";
+import { JournalEvidenceReview } from "@/components/bookkeeping/JournalEvidenceReview";
 import { accountsWorkspaceLink, buildManualJournal, validAccountingDate, londonAccountingDate } from "@/lib/bookkeepingHandoff";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
@@ -48,6 +48,8 @@ export default function Bookkeeping() {
   const { selectedClientId, selectedClientName } = useClientContext();
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [showAddJournal, setShowAddJournal] = useState(false);
+  const [journalReview, setJournalReview] = useState<{id:string;clientId:string;scope:string}|null>(null);
+  const reviewScope = JSON.stringify([tenantId,user?.id,selectedClientId]);
   const [accountForm, setAccountForm] = useState({ code: "", name: "", account_type: "expense" });
   const [journalForm, setJournalForm] = useState({ entry_date: londonAccountingDate(), reference: "", narration: "", client_id: "" });
   const [selectedPeriodId, setSelectedPeriodId] = useState<string>("");
@@ -58,6 +60,7 @@ export default function Bookkeeping() {
 
   useEffect(() => {
     setSelectedPeriodId("");
+    setJournalReview(null);
     setShowAddJournal(false);
     setJournalForm({ entry_date: londonAccountingDate(), reference: "", narration: "", client_id: selectedClientId ?? "" });
     setJournalLines([{account_id:"", debit:"",credit:"",description:""},{account_id:"",debit:"",credit:"",description:""}]);
@@ -75,7 +78,7 @@ export default function Bookkeeping() {
   const { data: journals = [], isLoading: loadingJournals, isError: journalsError, refetch: refetchJournals } = useQuery({
     queryKey: ["journal_entries", tenantId, user?.id, selectedClientId, allowed],
     queryFn: async () => {
-      let q = supabase.from("journal_entries").select("id, entry_date, reference, narration, client_id, is_posted, journal_lines(account_id, debit, credit), clients(legal_name)").eq("tenant_id", tenantId!);
+      let q = supabase.from("journal_entries").select("id, entry_date, reference, narration, client_id, is_posted, clients(legal_name)").eq("tenant_id", tenantId!);
       if (selectedClientId) q = q.eq("client_id", selectedClientId);
       const { data, error } = await q.order("entry_date", { ascending: false }).limit(100);
       if (error) throw error;
@@ -231,7 +234,8 @@ export default function Bookkeeping() {
               <Plus className="w-4 h-4" /> New Journal Entry
             </Button>
           </div>
-          <p className="text-xs text-muted-foreground">Latest 100 visible journals. General journal posting is unavailable until the transactional approval procedure is verified; receipts and bank transactions use their own review workflows.</p>
+          {journalReview?.scope===reviewScope&&!journalsError&&journals.some(j=>j.id===journalReview.id&&j.client_id===journalReview.clientId)&&<JournalEvidenceReview key={reviewScope+":"+journalReview.id} journalId={journalReview.id} clientId={journalReview.clientId} onClose={()=>setJournalReview(null)}/>}
+          <p className="text-xs text-muted-foreground">Latest 100 visible journal headers. Open evidence review to check the retrieved lines and recorded posting status. General journal posting is unavailable until the transactional approval procedure is verified; receipts and bank transactions use their own review workflows.</p>
           <Card>
             <CardContent className="pt-6">
               {journalsError ? <div role="alert">Journal history unavailable. <Button variant="outline" onClick={() => void refetchJournals()}>Retry</Button></div> : loadingJournals ? (
@@ -246,7 +250,6 @@ export default function Bookkeeping() {
                       <TableHead>Reference</TableHead>
                       <TableHead>Narration</TableHead>
                       <TableHead>Client</TableHead>
-                      <TableHead>Lines</TableHead>
                       <TableHead>Status</TableHead>
                       <TableHead className="w-10"></TableHead>
                     </TableRow>
@@ -258,16 +261,15 @@ export default function Bookkeeping() {
                         <TableCell className="font-mono text-sm">{j.reference || "—"}</TableCell>
                         <TableCell className="text-sm">{j.narration || "—"}</TableCell>
                         <TableCell className="text-sm">{j.clients?.legal_name || "—"}</TableCell>
-                        <TableCell className="text-sm">{j.journal_lines?.length || 0}</TableCell>
                         <TableCell>
                           {j.is_posted ? (
-                            <Badge className="bg-success text-success-foreground">Posted</Badge>
+                            <Badge variant="outline">Recorded posted</Badge>
                           ) : (
-                            <Badge variant="outline">{inspectQuickEntryLines(j.journal_lines).status === "balanced" ? "Balanced draft" : "Needs review"}</Badge>
+                            <Badge variant="outline">Draft · review lines</Badge>
                           )}
                         </TableCell>
                         <TableCell>
-                          {!j.is_posted && <span className="text-xs text-muted-foreground">Posting control required</span>}
+                          {j.client_id ? <Button variant="outline" size="sm" className="min-h-11" aria-label={"Review journal " + (j.reference || j.id)} onClick={()=>setJournalReview({id:j.id,clientId:j.client_id,scope:reviewScope})}>Review lines</Button> : <span className="text-xs text-muted-foreground">Client scope required</span>}
                         </TableCell>
                       </TableRow>
                     ))}
