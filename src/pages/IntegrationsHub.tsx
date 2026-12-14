@@ -1,3 +1,4 @@
+import { DishbeeStatementReview } from "@/components/DishbeeStatementReview";
 import { FinancialEventPreflight } from "@/components/FinancialEventPreflight";
 import { PortfolioConnectionReadiness } from "@/components/PortfolioConnectionReadiness";
 import { FactoryConnectionPanel } from "@/components/intelligence/FactoryConnectionPanel";
@@ -58,6 +59,7 @@ export default function IntegrationsHub() {
       <FactoryConnectionPanel />
       <PortfolioConnectionReadiness />
       <FinancialEventPreflight key={String(nav.tenantId) + ":" + String(nav.user?.id)} />
+      <DishbeeStatementReview key={"dishbee:" + String(nav.tenantId) + ":" + String(nav.user?.id)} />
     </div>
   );
 }
