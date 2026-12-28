@@ -2,8 +2,17 @@ name: CI
 
 on:
   pull_request:
+    paths-ignore:
+    - README.md
+    - docs/**/*.md
   push:
-    branches: [main, "codex/**", "feature/**"]
+    branches:
+    - main
+    - codex/**
+    - feature/**
+    paths-ignore:
+    - README.md
+    - docs/**/*.md
 
 permissions:
   contents: read
